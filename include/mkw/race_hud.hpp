@@ -1,5 +1,7 @@
 #pragma once
 #include <algorithm>
+#include <array>
+#include <cstdint>
 #include <memory>
 #include <mkw/math.hpp>
 #include <mkw/race_hud_layout.hpp>
@@ -54,6 +56,21 @@ public:
     void drawBombBlast(Renderer&,const C3D_Mtx& transform,unsigned age) const;
     bool speedometer=true; // SELECT toggles it during a race
     bool grandPrix=false;  // a Grand Prix race (RaceConfig +0xB70 0): no name balloons
+    // Release 2 Time Trial pages, set by main.cpp before drawOverlay (findings/r2_race_plan.md):
+    // the race page (RacePage_initControls 0x80857CC0 mask 0x116E: no CtrlRaceRankNum, plus
+    // TimeDiffGhost and GhostMessage) and the replay page 0x37 (mask 4: the count only).
+    struct TimeTrialPage {
+        bool race=false;             // Time Trial race page: no position
+        bool replay=false;           // View Replay / Watch the Replay page: only the count and finish text
+        bool noNameBalloons=false;   // View Replay (camera mode 1): CtrlRaceNameBalloon_calcSelf hides them
+        uint16_t finishMessage=0x4B5;// CountGO at the finish: 0x4B5 FINISH!, 0x4B6 YOU WIN!, 0x4B7 YOU LOSE, 0 none
+        uint8_t diffLook=0;          // GhostDiffTime::Look: 0 hidden, 1 ahead (good_score), 2 behind (bad_score)
+        unsigned diffFrame=0;        // its animation frame
+        std::array<char16_t,10> diffText{};
+        bool ghostMessage=false;     // "Unable to create a ghost." (Race.bmg 0x45F)
+    };
+    TimeTrialPage timeTrial{};
+    bool timeTrialArt=true;          // load() loads the Time Trial sprites (set before load)
 private:
     struct Impl;std::unique_ptr<Impl> impl_;
 };

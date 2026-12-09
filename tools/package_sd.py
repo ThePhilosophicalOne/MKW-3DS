@@ -43,6 +43,16 @@ for course in catalog['courses']:
   for model in (assets/relative).read_text().split():
    if not model or any(c not in 'abcdefghijklmnopqrstuvwxyz_0123456789' for c in model):raise ValueError('Invalid course model name')
    models.append(model)
+# Staff ghosts (Release 2): tools/cook_staff_ghosts.py manifest + the 64 disc RKGs, hash-checked.
+staff=json.loads((assets/'models/staff-ghosts.json').read_text())
+if staff.get('version')!=1 or len(staff.get('ghosts',[]))!=64:raise ValueError('Cook the staff ghosts (tools/cook_staff_ghosts.py) before packaging')
+files[assets/'models/staff-ghosts.json']=Path('models/staff-ghosts.json')
+for g in staff['ghosts']:
+ relative=Path(g['path'])
+ if relative.parent.parent!=Path('Race/TimeAttack') or relative.suffix!='.rkg':raise ValueError('Invalid staff ghost path')
+ source=ROOT/'data/extracted'/relative
+ if hashlib.sha256(source.read_bytes()).hexdigest()!=g['sha256']:raise ValueError('Staff ghost changed: '+relative.as_posix())
+ files[source]=relative
 roster=json.loads(roster_asset('models/roster.json').read_text())
 if roster.get('version')!=1 or len(roster.get('characters',[]))!=24:raise ValueError('Cook all 24 retail drivers with tools/cook_full_roster.py before packaging')
 files[roster_asset('models/roster.json')]=Path('models/roster.json')

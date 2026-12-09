@@ -56,6 +56,9 @@ public:
  void quit();                  // RaceRSARPlayer::Stop: the race is left
  void fadeOut();               // the scene fade-out started: RaceRSARPlayer::Stop's 20-frame fades
  bool active() const { return active_; }
+ // The goal music started at the finish is still playing (Release 2: fn_1_1E9374 PAL 0x806F9728,
+ // which the View Replay loop waits on; it returns -1 once no goal stream plays).
+ bool goalMusicPlaying() const { return active_ && goalSound_ != 0xFFFFFFFFu && bgm_.activeSound() == goalSound_; }
  // QA: called with a line on every race state change and countdown/lap sound.
  void setTrace(void (*trace)(const char* line, void* context), void* context) { trace_ = trace; traceContext_ = context; }
 
@@ -116,6 +119,7 @@ private:
  void (*trace_)(const char*, void*) = nullptr; void* traceContext_ = nullptr;
  unsigned tick_ = 0;
  std::uint16_t goalVoice_[3]{};   // the local racer's result voices (planScene)
+ std::uint32_t goalSound_ = 0xFFFFFFFFu;   // the goal music of this race (state 7)
  RaceAudioLayer layer_;        // KartActor & co. on the audio thread
  Track players_[11];           // PlayersVolumeMgr
  Track race_;                  // RaceMgr+0x54 (players 2-6 at the race start)

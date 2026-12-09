@@ -76,8 +76,12 @@ bool buildRkg(const GhostRecorder& inputs,const GhostInfo& info,uint8_t* out){
     put32(out+0xc,uint32_t(info.type&0x7f)<<18|uint32_t(info.automaticDrift)<<17|uint32_t(length));
     out[0x10]=uint8_t(info.laps.size());
     for(unsigned i=0;i<info.laps.size();++i){const uint32_t t=packTime(info.laps[i]);out[0x11+3*i]=uint8_t(t>>16);out[0x12+3*i]=uint8_t(t>>8);out[0x13+3*i]=uint8_t(t);}
-    // Location sharing off.
-    out[0x34]=out[0x35]=out[0x36]=out[0x37]=0xff;
+    // GhostFile::writeHeader (PAL 0x8051C7F4): location at 0x34, the driver's
+    // Mii (RFL store data) at 0x3C with its CRC-16 at 0x86. Only the Mii's name
+    // (+0x02) and ID (+0x18) exist on the 3DS; the rest of the Mii stays zero.
+    put32(out+0x34,info.location);
+    for(unsigned i=0;i<info.miiName.size();++i)put16(out+0x3e +2*i,info.miiName[i]);
+    std::memcpy(out+0x54,info.miiId.data(),info.miiId.size());
     put16(out+0x86,crc16(out+0x3c,0x4a));
     put32(out+RkgSize-4,rkgCrc32(out,RkgSize-4));
     return true;
@@ -86,11 +90,30 @@ bool buildRkg(const GhostRecorder& inputs,const GhostInfo& info,uint8_t* out){
 bool peekRkgHeader(const uint8_t* d,std::size_t size,GhostHeader& h){
     if(size<0x10||std::memcmp(d,"RKGD",4))return false;
     const uint32_t a=get32(d+0x4),b=get32(d+0x8),c=get32(d+0xc);
+    h=GhostHeader{};
     h.finish={uint16_t(a>>25),uint8_t(a>>18&0x7f),uint16_t(a>>8&0x3ff)};
     h.course=uint8_t(a>>2&0x3f);
     h.vehicle=uint8_t(b>>26);h.character=uint8_t(b>>20&0x3f);
-    h.compressed=c>>27&1;h.automaticDrift=c>>17&1;
-    return (b>>13&0x7f)<100&&(b>>9&0xf)<=12&&(b>>4&0x1f)<32;
+    h.year=uint8_t(b>>13&0x7f);h.month=uint8_t(b>>9&0xf);h.day=uint8_t(b>>4&0x1f);
+    h.controller=uint8_t(b&0xf);
+    h.compressed=c>>27&1;h.automaticDrift=c>>17&1;h.type=uint8_t(c>>18&0x7f);
+    if(size>=RkgHeaderSize){
+        h.lapCount=std::min<uint8_t>(d[0x10],uint8_t(h.laps.size()));
+        for(unsigned i=0;i<h.lapCount;++i){
+            const uint32_t t=uint32_t(d[0x11+3*i])<<24|uint32_t(d[0x12+3*i])<<16|uint32_t(d[0x13+3*i])<<8;
+            h.laps[i]={uint16_t(t>>25),uint8_t(t>>18&0x7f),uint16_t(t>>8&0x3ff)};
+        }
+        h.location=get32(d+0x34);
+        for(unsigned i=0;i<h.miiName.size();++i){
+            const char16_t ch=char16_t(get16(d+0x3e +2*i));
+            if(!ch)break;
+            h.miiName[i]=ch;
+        }
+        std::memcpy(h.miiId.data(),d+0x54,h.miiId.size());
+    }
+    // GhostFile::readHeader (PAL 0x8051C530): vehicle < 36, character < 48,
+    // year < 100, month <= 12, day < 32.
+    return h.vehicle<36&&h.character<48&&h.year<100&&h.month<=12&&h.day<32;
 }
 
 bool readRkgHeader(const uint8_t* d,std::size_t size,GhostHeader& h){

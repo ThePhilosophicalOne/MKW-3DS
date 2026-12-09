@@ -131,6 +131,105 @@ def font_strings(path, labels):
     return result
 
 
+def font_cell(path):
+    data = path.read_bytes()
+    for tag, _, start in sections(data):
+        if tag == b"TGLP":
+            return struct.unpack_from(">2B", data, start)
+    raise ValueError("No glyph sheet in " + str(path))
+
+
+def text_pane(path, name):
+    """A txt1 pane of a BRLYT: centre, scale, alpha, text position and font size (layout units)."""
+    data = path.read_bytes()
+    for tag, _, start in sections(data):
+        if tag == b"txt1" and string(data, start+4) == name:
+            x, y, _, _, _, _, sx, sy, w, h = struct.unpack_from(">10f", data, start+28)
+            return {"x": x, "y": y, "sx": sx, "sy": sy, "w": w, "h": h, "alpha": data[start+2],
+                    "position": data[start+0x4C], "font": struct.unpack_from(">2f", data, start+0x5C)}
+    raise ValueError("Missing text pane %s in %s" % (name, path))
+
+
+def material_colors(path, name):
+    """TEV colours C0 and C1 (RGBA) of a BRLYT material."""
+    data = path.read_bytes()
+    for tag, block, start in sections(data):
+        if tag != b"mat1":
+            continue
+        for i in range(struct.unpack_from(">H", data, start)[0]):
+            entry = block+struct.unpack_from(">I", data, start+4+4*i)[0]
+            if data[entry:entry+20].split(b"\0")[0].decode("ascii") == name:
+                colors = struct.unpack_from(">8h", data, entry+20)
+                return list(colors[:4]), list(colors[4:])
+    raise ValueError("Missing material %s in %s" % (name, path))
+
+
+def time_trial_layout(ui, localized, scale, kanji, evidence):
+    """Release 2 race-side Time Trial HUD: the ghost time difference, the in-race GhostMessage and
+    the race timer's lap colour, from the original BRCTR/BRLYT/BRLAN (findings/r2_race_plan.md)."""
+    def packed(channels):
+        return sum(max(0, min(255, round(c))) << (24-8*i) for i, c in enumerate(channels))
+    kcw, kch = font_cell(kanji)
+    lines = ["// Release 2 Time Trial HUD. A pose is the text's anchor in 3DS pixels (diff: centre; message:",
+             "// top-left), the drawn width per pixel of a kart_kanji_font glyph cell, and the text height.",
+             "struct HudTextPose {float x,y,scaleX,height;};"]
+    # CtrlRaceGhostDiffTime: TextTime.brctr "TimeDiffGhost" over digital_font_number.brlyt "number"
+    # (text position 4 = centred), font size 43 x 51; the glyphs are kart_kanji_font picture characters.
+    digital = ui/"blyt/digital_font_number.brlyt"
+    x, y, _, sx, sy = variant(ui/"ctrl/TextTime.brctr", "TimeDiffGhost")
+    number = text_pane(digital, "number")
+    if number["position"] != 4:
+        raise ValueError("TimeDiffGhost text is no longer centred")
+    fw, fh = number["font"]
+    lines.append("inline constexpr HudTextPose HudDiffText{%.8ff,%.8ff,%.8ff,%.8ff};" % (
+        200+(x+number["x"]*sx)*scale, 120-(y+number["y"]*sy)*scale,
+        fw/kcw*number["sx"]*sx*scale, fh*number["sy"]*sy*scale))
+    # good_score / bad_score (flash_c_change 0 / 1): pane alpha and the material's C0 / C1 per frame.
+    c0d, c1d = material_colors(digital, "number")
+    lines.append("struct HudDiffFrame {float alpha;uint32_t color0,color1;};")
+    clips = []
+    for clip in ("good_score", "bad_score"):
+        path = ui/f"anim/digital_font_number_{clip}.brlan"
+        duration, tracks = animation(path)
+        evidence.append(path)
+        rows = []
+        for frame in range(duration+1):
+            read = lambda kind, target, default: sample(tracks[("number", kind, target)], frame) if ("number", kind, target) in tracks else default
+            rows.append("{%.8ff,0x%08xu,0x%08xu}" % (read("RLVC", 16, number["alpha"])/255,
+                        packed([read("RLMC", 4+i, c) for i, c in enumerate(c0d)]),
+                        packed([read("RLMC", 8+i, c) for i, c in enumerate(c1d)])))
+        clips.append(rows)
+    if len(clips[0]) != len(clips[1]):
+        raise ValueError("good_score and bad_score no longer have the same length")
+    lines.append(f"inline constexpr std::array<std::array<HudDiffFrame,{len(clips[0])}>,2> HudDiffFrames{{{{")
+    lines += ["    {{" + ",".join(rows) + "}}," for rows in clips]
+    lines.append("}};")
+    # GhostMessage.brctr "GhostMessage" over live_message.brlyt TextBox_00 (text position 0 = top-left).
+    live = ui/"blyt/live_message.brlyt"
+    x, y, _, sx, sy = variant(ui/"ctrl/GhostMessage.brctr", "GhostMessage")
+    box = text_pane(live, "TextBox_00")
+    if box["position"] != 0:
+        raise ValueError("GhostMessage text is no longer top-left")
+    fw, fh = box["font"]
+    left = x+(box["x"]-box["w"]*box["sx"]/2)*sx
+    top = y+(box["y"]+box["h"]*box["sy"]/2)*sy
+    lines.append("inline constexpr HudTextPose HudGhostMessageText{%.8ff,%.8ff,%.8ff,%.8ff};" % (
+        200+left*scale, 120-top*scale, fw/kcw*box["sx"]*sx*scale, fh*box["sy"]*sy*scale))
+    c0, c1 = material_colors(live, "TextBox_00")
+    lines.append("inline constexpr uint32_t HudGhostMessageColor0=0x%08xu,HudGhostMessageColor1=0x%08xu;" % (packed(c0), packed(c1)))
+    # CtrlRaceTime eAFColor 'best' (game_image_number_best_lap.brlan, fn_1_2E84C4): material C1 per frame
+    # on every digit pane (the same curve; time_01 is read), looping; 'normal' is plain white.
+    path = localized/"anim/game_image_number_best_lap.brlan"
+    duration, tracks = animation(path)
+    if ("time_01", "RLMC", 9) not in tracks:
+        raise ValueError("best_lap no longer animates the digits' C1")
+    best = [packed([sample(tracks[("time_01", "RLMC", 8+i)], frame) if ("time_01", "RLMC", 8+i) in tracks else 255 for i in range(4)])
+            for frame in range(duration)]
+    lines.append(f"inline constexpr std::array<uint32_t,{duration}> HudLapBestColor1{{{{" + ",".join("0x%08xu" % v for v in best) + "}};")
+    evidence += [ui/"ctrl/TextTime.brctr", digital, ui/"ctrl/GhostMessage.brctr", live, path]
+    return lines
+
+
 def cook_hud(root, output, manifest, sprite, image_sprite, digest):
     ui = root / "assets/race-ui/Race/game_image"
     localized = root / "assets/race-ui/Race_U/game_image"
@@ -142,7 +241,10 @@ def cook_hud(root, output, manifest, sprite, image_sprite, digest):
     for name, path in sources:
         extras[name] = sprite(path, "hud_"+name, output)
     font = root/"assets/race-ui/Font/tt_kart_font_rodan_ntlg_pro_b.brfnt"
-    labels = {"count_3":"3", "count_2":"2", "count_1":"1", "go":"GO!", "finish":"FINISH!"}
+    # CountGO texts: the countdown, FINISH! (Race.bmg 0x4B5) and, against another player's
+    # ghost, YOU WIN! / YOU LOSE (0x4B6 / 0x4B7, RacePage_beforeCalc PAL 0x80856CEC).
+    labels = {"count_3":"3", "count_2":"2", "count_1":"1", "go":"GO!", "finish":"FINISH!",
+              "you_win":"YOU WIN!", "you_lose":"YOU LOSE"}
     messages = (root/"assets/race-ui/Race_U/message/Race.bmg").read_bytes()
     glyphs = font_strings(font, labels.values())
     for name, label in labels.items():
@@ -151,6 +253,28 @@ def cook_hud(root, output, manifest, sprite, image_sprite, digest):
         record = image_sprite(glyphs[label], "hud_"+name, output)
         record.update(source=font.relative_to(root).as_posix(), source_sha256=digest(font), text=label)
         extras[name] = record
+    # The ghost time difference (CtrlRaceGhostDiffTime, PAL 0x807EE548): Common.bmg 0x25B3 / 0x25B4
+    # are a sign and nine digit messages (fn_1_350530: 0x2580+d, 0x258A ', 0x258B "), each one
+    # picture-font character (BMG escape group 1). Only kart_kanji_font has them (U+2460..U+246E).
+    kanji = root/"assets/race-ui/Font/kart_kanji_font.brfnt"
+    common = (root/"assets/race-ui/Race_U/message/Common.bmg").read_bytes()
+    diff = {f"diff_{d}": chr(0x2460+d) for d in range(10)}
+    diff.update(diff_minute="⑪", diff_second="⑫", diff_minus="⑭", diff_plus="⑮")
+    diff_glyphs = font_strings(kanji, diff.values())
+    for name, glyph in diff.items():
+        if bytes([0, 0x1a, 8, 1, 0, 0]) + glyph.encode("utf-16be") not in common:
+            raise ValueError("Time difference glyph missing from Common.bmg: U+%04X" % ord(glyph))
+        record = image_sprite(diff_glyphs[glyph], "hud_"+name, output)
+        record.update(source=kanji.relative_to(root).as_posix(), source_sha256=digest(kanji), text="U+%04X" % ord(glyph))
+        extras[name] = record
+    # The Time Trial race page's GhostMessage (RacePage_initControls 0x80857CC0, bit 0x1000):
+    # Race.bmg 0x45F in live_message.brlyt's TextBox_00 (kart_kanji_font).
+    ghost_text = "Unable to create a ghost."
+    if ghost_text.encode("utf-16be")+b"\0\0" not in messages:
+        raise ValueError("Ghost message missing from source BMG: " + ghost_text)
+    record = image_sprite(font_strings(kanji, [ghost_text])[ghost_text], "hud_ghost_message", output)
+    record.update(source=kanji.relative_to(root).as_posix(), source_sha256=digest(kanji), text=ghost_text)
+    extras["ghost_message"] = record
 
     # The Blooper overlay lives in REFT/REFF, not the UI archive. Preserve its
     # original alpha mask and every baked B splat scale/fade sample.
@@ -233,11 +357,14 @@ def cook_hud(root, output, manifest, sprite, image_sprite, digest):
               "inline constexpr std::array<HudInkFrame,450> HudInkFrames{{"]
     lines += ["    {"+",".join(f"{v:.8f}f" for v in frame)+"}," for frame in ink_frames]
     lines += ["}};",f"inline constexpr float HudInkHalfExtent={ink_effect['size'][0]:.8f}f;",
-              f"inline constexpr float HudInkDepth={-ink_effect['translate'][2]:.8f}f;", "}", ""]
+              f"inline constexpr float HudInkDepth={-ink_effect['translate'][2]:.8f}f;"]
+    evidence_tt = []
+    lines += time_trial_layout(ui, localized, scale, kanji, evidence_tt)
+    lines += ["}", ""]
     (root/"include/mkw/race_hud_layout.hpp").write_text("\n".join(lines))
     evidence = [ui/"ctrl/item_window_new.brctr",ui/"ctrl/lap_number.brctr",ui/"ctrl/position.brctr",
                 ui/"blyt/item_window.brlyt",localized/"blyt/game_image_lap.brlyt",localized/"blyt/game_image_position.brlyt",
-                ui/"blyt/go.brlyt",ui/"anim/go_fade_in.brlan",font]
+                ui/"blyt/go.brlyt",ui/"anim/go_fade_in.brlan",font,kanji,*evidence_tt]
     manifest["hudLayout"] = {"sourceCanvas":[832,456],"targetCanvas":[400,240],"uniformScale":scale,
                              "adaptation":"Uniform vertical scale; retain source left/right corner offsets at 5:3.",
                              "rectangles":rects,"countdownFrames":frames,

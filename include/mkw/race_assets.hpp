@@ -53,8 +53,8 @@ inline constexpr std::array<RaceSprite,10> HudDigits{{
     {"textures/hud_digit_8.t3x",1.000000000f,1.000000000f,64,64},
     {"textures/hud_digit_9.t3x",1.000000000f,1.000000000f,64,64},
 }};
-enum HudExtra {HudFrame,HudLap,HudSlash,HudMushroomTwo,HudCount3,HudCount2,HudCount1,HudGo,HudFinish,HudInk,HudExtraCount};
-inline constexpr std::array<RaceSprite,10> HudExtras{{
+enum HudExtra {HudFrame,HudLap,HudSlash,HudMushroomTwo,HudCount3,HudCount2,HudCount1,HudGo,HudFinish,HudYouWin,HudYouLose,HudDiff0,HudDiff1,HudDiff2,HudDiff3,HudDiff4,HudDiff5,HudDiff6,HudDiff7,HudDiff8,HudDiff9,HudDiffMinute,HudDiffSecond,HudDiffMinus,HudDiffPlus,HudGhostMessage,HudInk,HudExtraCount};
+inline constexpr std::array<RaceSprite,27> HudExtras{{
     {"textures/hud_frame.t3x",1.000000000f,0.804687500f,128,103},
     {"textures/hud_lap.t3x",0.937500000f,0.625000000f,240,40},
     {"textures/hud_slash.t3x",1.000000000f,1.000000000f,64,64},
@@ -64,6 +64,23 @@ inline constexpr std::array<RaceSprite,10> HudExtras{{
     {"textures/hud_count_1.t3x",0.812500000f,0.671875000f,26,43},
     {"textures/hud_go.t3x",0.984375000f,0.671875000f,63,43},
     {"textures/hud_finish.t3x",0.992187500f,0.671875000f,127,43},
+    {"textures/hud_you_win.t3x",0.644531250f,0.671875000f,165,43},
+    {"textures/hud_you_lose.t3x",0.671875000f,0.671875000f,172,43},
+    {"textures/hud_diff_0.t3x",0.515625000f,0.796875000f,33,51},
+    {"textures/hud_diff_1.t3x",0.515625000f,0.796875000f,33,51},
+    {"textures/hud_diff_2.t3x",0.515625000f,0.796875000f,33,51},
+    {"textures/hud_diff_3.t3x",0.515625000f,0.796875000f,33,51},
+    {"textures/hud_diff_4.t3x",0.515625000f,0.796875000f,33,51},
+    {"textures/hud_diff_5.t3x",0.515625000f,0.796875000f,33,51},
+    {"textures/hud_diff_6.t3x",0.515625000f,0.796875000f,33,51},
+    {"textures/hud_diff_7.t3x",0.515625000f,0.796875000f,33,51},
+    {"textures/hud_diff_8.t3x",0.515625000f,0.796875000f,33,51},
+    {"textures/hud_diff_9.t3x",0.515625000f,0.796875000f,33,51},
+    {"textures/hud_diff_minute.t3x",0.625000000f,0.796875000f,20,51},
+    {"textures/hud_diff_second.t3x",0.625000000f,0.796875000f,20,51},
+    {"textures/hud_diff_minus.t3x",0.515625000f,0.796875000f,33,51},
+    {"textures/hud_diff_plus.t3x",0.515625000f,0.796875000f,33,51},
+    {"textures/hud_ghost_message.t3x",0.908203125f,0.796875000f,465,51},
     {"textures/hud_ink.t3x",1.000000000f,1.000000000f,128,128},
 }};
 inline constexpr std::array<const char*,21> ItemModels{{

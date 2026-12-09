@@ -18,6 +18,8 @@ static_assert(sizeof(FlowQuad)==sizeof(Renderer::MaterialQuad)&&std::is_standard
 struct RaceFlowUi::Impl {
  Texture wipe;
  std::array<Texture,FlowResultTextures.size()> results;unsigned loaded=0;bool failed=false;
+ // Time Trials: FlowTimeTrialTextures (batch index FlowDrawer::TimeTrialTextureBase + i).
+ std::array<Texture,FlowTimeTrialTextures.size()> timeTrial;bool tt=false;
  std::array<Texture,2> demo;bool drawingDemo=false; // the card's font and icon
  FlowDrawer drawer;
  Renderer* renderer=nullptr;
@@ -25,7 +27,10 @@ struct RaceFlowUi::Impl {
   auto& m=*static_cast<Impl*>(context);
   Texture* t=nullptr;
   if(m.drawingDemo)t=batch.texture>=0&&unsigned(batch.texture)<m.demo.size()?&m.demo[batch.texture]:nullptr;
-  else t=batch.texture>=0&&unsigned(batch.texture)<m.results.size()?&m.results[batch.texture]:nullptr;
+  else if(batch.texture>=FlowDrawer::TimeTrialTextureBase){
+   const unsigned i=unsigned(batch.texture-FlowDrawer::TimeTrialTextureBase);
+   t=i<m.timeTrial.size()?&m.timeTrial[i]:nullptr;
+  }else t=batch.texture>=0&&unsigned(batch.texture)<m.results.size()?&m.results[batch.texture]:nullptr;
   if(batch.texture>=0&&(!t||!t->ready))return;
   // The sampler wrap is set where the quads are drawn (the render thread in races).
   m.renderer->drawScreenMaterialQuads(t,reinterpret_cast<const Renderer::MaterialQuad*>(batch.quads),batch.count,batch.color0,batch.color1,
@@ -66,22 +71,55 @@ void RaceFlowUi::drawDemo(Renderer& renderer,const FlowDemoCard& card){
  m.drawingDemo=false;
 }
 
+namespace {
+// The kart_kanji_font subset of the GP/VS boards (slot 4): Time Trials draw every text with
+// the Latin text font instead, so it is not loaded there.
+constexpr unsigned GpVsFontSlot=4;
+// What the replay pause pages and page 0x21 need: the button plate pattern (results slot 2),
+// the text font and the message window (Time Trial slots).
+constexpr unsigned PauseResultSlot=2;
+}
+void RaceFlowUi::setTimeTrial(bool timeTrial){impl_->tt=timeTrial;}
+
 bool RaceFlowUi::loadResultsStep(){
  auto& m=*impl_;
  if(m.failed)return false;
- if(m.loaded<m.results.size()){
-  if(!m.results[m.loaded].load(FlowResultTextures[m.loaded])){m.failed=true;return false;}
-  ++m.loaded;
+ // One texture per call (the FINISH animation leaves time before the board).
+ for(unsigned i=0;i<m.results.size();++i){
+  if(m.results[i].ready||(m.tt&&i==GpVsFontSlot))continue;
+  if(!m.results[i].load(FlowResultTextures[i])){m.failed=true;return false;}
+  return false;
  }
- return m.loaded==m.results.size();
+ if(m.tt)for(unsigned i=0;i<m.timeTrial.size();++i){
+  if(m.timeTrial[i].ready)continue;
+  if(!m.timeTrial[i].load(FlowTimeTrialTextures[i])){m.failed=true;return false;}
+  return false;
+ }
+ m.loaded=unsigned(m.results.size());
+ return true;
+}
+bool RaceFlowUi::loadPauseStep(){
+ auto& m=*impl_;
+ if(m.failed)return false;
+ if(!m.results[PauseResultSlot].ready){if(!m.results[PauseResultSlot].load(FlowResultTextures[PauseResultSlot]))m.failed=true;return false;}
+ for(const unsigned i:{unsigned(FlowTTTextTexture),unsigned(FlowTTWindowTexture)}){
+  if(m.timeTrial[i].ready)continue;
+  if(!m.timeTrial[i].load(FlowTimeTrialTextures[i]))m.failed=true;
+  return false;
+ }
+ return true;
+}
+bool RaceFlowUi::pauseLoaded()const{
+ const auto& m=*impl_;
+ return m.results[PauseResultSlot].ready&&m.timeTrial[FlowTTTextTexture].ready&&m.timeTrial[FlowTTWindowTexture].ready;
 }
 void RaceFlowUi::unloadResults(){
- auto& m=*impl_;for(auto& t:m.results)t.reset();
+ auto& m=*impl_;for(auto& t:m.results)t.reset();for(auto& t:m.timeTrial)t.reset();
  m.loaded=0;m.failed=false;m.drawer.reset();
 }
 bool RaceFlowUi::resultsLoaded()const{return impl_->loaded==impl_->results.size();}
 bool RaceFlowUi::resultsFailed()const{return impl_->failed;}
-unsigned RaceFlowUi::resultsBytes()const{unsigned n=0;for(const auto& t:impl_->results)n+=t.bytes();return n;}
+unsigned RaceFlowUi::resultsBytes()const{unsigned n=0;for(const auto& t:impl_->results)n+=t.bytes();for(const auto& t:impl_->timeTrial)n+=t.bytes();return n;}
 
 void RaceFlowUi::drawWipe(Renderer& renderer,float progress){
  auto& m=*impl_;
@@ -100,6 +138,13 @@ void RaceFlowUi::drawWipe(Renderer& renderer,float progress){
 }
 
 void RaceFlowUi::step(const RaceResultsFlow& flow){impl_->drawer.step(flow);}
+void RaceFlowUi::stepPause(const RaceReplayPause& pause){impl_->drawer.stepPause(pause);}
+void RaceFlowUi::drawPause(Renderer& renderer,const RaceReplayPause& pause){
+ auto& m=*impl_;
+ if(!pauseLoaded())return;
+ m.renderer=&renderer;
+ m.drawer.drawPause(pause,&Impl::submit,&m);
+}
 
 void RaceFlowUi::drawResults(Renderer& renderer,const RaceResultsFlow& flow){
  auto& m=*impl_;

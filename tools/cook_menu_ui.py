@@ -311,7 +311,10 @@ SAVE_MESSAGE_IDS=[0x7d0,0x7df,0x7eb,0x805,0x807,0x80b,0x80c,0x811,0x814,0x817,0x
                   # MenuOther_U StaffRoll.bmg: the staff-roll templates and every entry (include/mkw/unlock_tables.hpp).
                   *range(0x22c4,0x22c7),*range(0x22ce,0x2322),
                   # EndingCloseBG's "CONGRATULATIONS!" (its brctr message, MenuOther_U Menu.bmg).
-                  0x1e16]
+                  0x1e16,
+                  # Release 2, GhostSelectPage: "n/N" 0x7D9, GhostInfo time 0x17A4 and player 0x251D
+                  # (Common.bmg); course names are 0x2454+ above.
+                  0x7d9,0x17a4,0x251d]
 def save_messages(path):
  """BMG text with its group-2 parameters as markers: the player or Mii name
  (types 0x0000 / 0x0012) U+0001, integer parameter n (type 0x0010) U+0002+n,
@@ -331,7 +334,10 @@ def save_messages(path):
     if size<4:raise ValueError('Invalid BMG control command')
     kind=struct.unpack_from('>H',d,at+4)[0] if size>=6 else -1
     if d[at+3]==2 and kind in (0,0x12):chars.append('\x01')
-    elif d[at+3]==2 and kind==0x10 and size>=8:chars.append(chr(2+min(struct.unpack_from('>H',d,at+6)[0],1)))
+    elif d[at+3]==2 and kind==0x10 and size>=8:
+     argument=struct.unpack_from('>H',d,at+6)[0];digits=struct.unpack_from('>H',d,at+8)[0] if size>=10 else 0
+     if argument>3 or digits>15:raise ValueError(f'BMG integer argument {argument} with {digits} digits')
+     chars.append(chr(0xe100+16*argument+digits) if argument>1 or digits else chr(2+argument))
     elif d[at+3]==2 and kind==0x11:chars.append('\x05' if size>=8 and struct.unpack_from('>H',d,at+6)[0]==1 else '\x04')
     # Group 0, type 1: the text colour (fn_1_BF430 PAL 0x805CF7E4), drawn by menu_ui.cpp runText.
     elif d[at+3]==0 and kind==1 and size>=8:chars.append(chr(0xe000+min(struct.unpack_from('>H',d,at+6)[0],0xff)))
@@ -352,6 +358,22 @@ def assign_text_styles(text_styles,panels):
    if style not in text_styles:text_styles.append(style)
    pane['textStyle']=text_styles.index(style)+1
 
+def staff_ghost_name_codes():
+ """Code points of the staff ghosts' Mii names (RKG 0x3E, 10 UTF-16BE units, cut at NUL):
+ the disc files that tools/cook_staff_ghosts.py ships, plus the three non-Latin glyphs their
+ names are known to use (U+2605, U+266A, U+25A0) for a tree where they are not extracted yet."""
+ codes={0x2605,0x266a,0x25a0}
+ for folder in ('ghost1','ghost2'):
+  for p in sorted((ROOT/'data/extracted/Race/TimeAttack'/folder).glob('*.rkg')):
+   if p.name.startswith('._'):continue
+   d=p.read_bytes();source(p)
+   if len(d)<0x52 or d[:4]!=b'RKGD':raise ValueError('Not an RKG: '+str(p))
+   for i in range(10):
+    c=struct.unpack_from('>H',d,0x3e+2*i)[0]
+    if not c:break
+    codes.add(c)
+ return {c for c in codes if c>=0x20}
+
 def bake_glyph_atlas():
  """Every kart_kanji_font glyph of Latin text (ASCII, Latin-1 and the
  punctuation Menu.bmg uses), white on alpha, in one atlas sprite."""
@@ -365,6 +387,11 @@ def bake_glyph_atlas():
    else:
     count=struct.unpack_from('>H',data,at+12)[0];available.update(struct.unpack_from('>H',data,at+14+i*4)[0] for i in range(count))
  codes=[c for c in [*range(0x20,0x7f),*range(0xa1,0x100),0x2018,0x2019,0x201c,0x201d,0x2026,0x2013,0x2014,0x2190] if c in available]
+ # Release 2 (owner decision 3: Latin plus the staff ghosts' own glyphs).
+ for c in sorted(staff_ghost_name_codes()):
+  if c in codes:continue
+  if c not in available:raise ValueError(f'Staff ghost name glyph U+{c:04X} is missing from kart_kanji_font')
+  codes.append(c)
  glyphs=font_strings(font,[chr(c) for c in codes])
  extension=ROOT/'assets/race-ui/Font/tt_kart_extension_font.brfnt';source(extension)
  ranks=[0xf061,0xf062,0xf063,0xf078,0xf079,0xf07a,0xf07b,0xf07c]
@@ -458,6 +485,23 @@ def bake_unlock_credits_pages(text_styles):
  bake_panel('ending_close','MenuOther/ending/blyt/ending_photo_snap_bg.brlyt',states=('',),exclude=('congratulations',))
  assign_text_styles(text_styles,['unlock_title_course','unlock_title_driver','unlock_title_mii','unlock_title_vehicle',
   'unlock_window_course','unlock_window_driver','unlock_window_mii','unlock_window_vehicle','staff_center','staff_top','staff_bottom','ending_close'])
+
+def bake_ghost_info_pictures():
+ """GhostInfo's picture panes (fn_1_D25B8): nintendo (types 0x25/0x26), handle (controller 0)
+ and nationality, picture "%03d" of the RKG country from chara_flag_machine_picture_common.
+ The character and machine pictures are the select pages' driver_N / vehicle_* sprites."""
+ timg=UI/'control/timg'
+ tpl('ghost_nintendo',timg/'tt_nintendo_120x32.tpl')
+ tpl('ghost_handle',timg/'fm_handle_new_x.tpl')
+ layout=UI/'control/blyt/chara_flag_machine_picture_common.brlyt';source(layout)
+ names={n['name'] for n in pane_nodes(layout)}
+ count=0
+ for t in sorted(timg.glob('[0-9][0-9][0-9]_[0-9][0-9][0-9]_*.tpl')):
+  if t.name.startswith('._'):continue
+  code=t.name.split('_')[1]
+  if code not in names:raise ValueError('Flag picture without its pane: '+t.name)
+  tpl('flag_'+code,t);count+=1
+ if count!=63:raise ValueError(f'Expected 63 flag pictures, found {count}')
 
 def bake_ok_glows(name,resource,drivers,cups,group_name='OK'):
  p=ROOT/'assets/menu-ui'/resource;binding=None
@@ -630,7 +674,10 @@ def main():
  # BattleCup::ControlStages::Load explicitly hides the noninteractive row's
  # frame; its source text boxes remain populated with the five stage names.
  bake_panel('battle_course','MenuSingle/control/blyt/common_w137_course_movie_text_only.brlyt',bounds=(-154,-26,154,26),exclude=('text',),hidden=('waku_null',))
- bake_panel('ghost_info','MenuSingle/control/blyt/common_w075_ghost_data.brlyt',states=('',),exclude=('text',),hidden=('handle','mii','nationality','chara','nintendo','machine','new_icon'),group_states={'Slide':'Show','NewIcon':'NewHide'})
+ # Release 2: the data panes (GhostInfo fill fn_1_D25B8 PAL 0x805E296C) are runtime sprites and
+ # text, so they are excluded from the image but stay visible in the pane records. The Mii face
+ # (Release 5) and the NEW badge (owner decision 5: never shown) stay hidden.
+ bake_panel('ghost_info','MenuSingle/control/blyt/common_w075_ghost_data.brlyt',states=('',),exclude=('text','handle','mii','nationality','chara','nintendo','machine'),hidden=('mii','new_icon'),group_states={'Slide':'Show','NewIcon':'NewHide'})
  bake_panel('ghost_page','MenuSingle/control/blyt/common_w104_page_number.brlyt',states=('',),bounds=(-150,-50,150,50),exclude=('text',))
  _,_,pane_records['header_text']=render_layout(UI/'bg/blyt/obi_top_text.brlyt',source,bounds=(-304,-228,304,228))
  _,_,pane_records['class_switch']=render_layout(UI/'control/blyt/common_w105_close_text.brlyt',source,bounds=(-304,-228,304,228))
@@ -846,6 +893,7 @@ def main():
  bake_late(menu_messages,labels,text_styles,text_unique,late_race_roles)
  save_texts,save_glyphs,glyph_cell=bake_save_pages(text_styles)
  bake_unlock_credits_pages(text_styles)
+ bake_ghost_info_pictures()
  # Recover selection magnification and entry duration from retail BRLAN.
  anim=UI/'button/anim/common_w004_menu_free_to_select.brlan';source(anim);dur,tracks=animation(anim)
  scales=[sample(tracks[('pause_w_fade_n','RLPA',6)],i) for i in range(dur)]

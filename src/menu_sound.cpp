@@ -116,6 +116,12 @@ void MenuSound::input(const MenuState& before, const MenuState& after, const UiI
   ui(after.selection.mixedEngineTypes?id::SE_UI_SHEET_RIGHT:id::SE_UI_SHEET_LEFT);
   return;
  }
+ // GhostSelectPage's SheetSelectControl (fn_1_125F9C / fn_1_126024 PAL 0x80636350 /
+ // 0x806363D8): UIControl_playSfx 0x15 right, 0x14 left.
+ if(before.page==UiPage::Ghost&&after.page==UiPage::Ghost&&before.ghostIndex!=after.ghostIndex){
+  ui(after.ghostSlideRight?id::SE_UI_SHEET_RIGHT:id::SE_UI_SHEET_LEFT);
+  return;
+ }
  // Pages::RaceMenu::OnButtonClick (80838664): Continue has no button sound;
  // leaving the race (restart, quit, the end-of-race choices) plays
  // SE_RC_PAUSE_EXIT_GAME (PlayEndRaceMenuButtonClickSound, 8070e54c).

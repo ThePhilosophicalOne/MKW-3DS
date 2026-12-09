@@ -345,6 +345,7 @@ void RaceBottomScreen::draw(Renderer& renderer,const BottomView& view){
         };
         for(unsigned i=0;i<racers;++i)drawRow(i);
     }
+    const unsigned timerFirst=m.count;
     if(atlas&&view.timerVisible&&!view.replay){
         // CtrlRaceTime_refresh (0x807F84C0): minutes clamp at 99'59"999.
         unsigned ms=view.milliseconds,minutes=ms/60000,seconds=ms/1000%60,milli=ms%1000;
@@ -365,6 +366,7 @@ void RaceBottomScreen::draw(Renderer& renderer,const BottomView& view){
             for(unsigned k=0;k<4;++k)q.color[k]=TimerGold[k];
         }
     }
+    const unsigned timerEnd=m.count;
     if(view.fade>0)m.add(RaceMapWhite,0,0,ScreenW,ScreenH,uint32_t(std::lround(view.fade*255.f)));
     const unsigned topCount=m.count-topFirst;
     // NW4R default material: lerp(C0 = transparent black, C1 = white, texture) x vertex colour.
@@ -375,6 +377,9 @@ void RaceBottomScreen::draw(Renderer& renderer,const BottomView& view){
     if(othersCount)renderer.drawScreenMaterialQuadsInPlace(&m.atlas,m.base+othersFirst,othersCount,0x00000000u,0xffffffffu,FaceAlphaRef);
     if(lightCount)renderer.drawScreenMaterialQuadsInPlace(&m.atlas,m.base+lightFirst,lightCount,0x00000000u,0xffffffffu);
     if(localCount)renderer.drawScreenMaterialQuadsInPlace(&m.atlas,m.base+localFirst,localCount,0x00000000u,0xffffffffu,FaceAlphaRef);
-    if(topCount)renderer.drawScreenMaterialQuadsInPlace(ui,m.base+topFirst,topCount,0x00000000u,0xffffffffu);
+    // The standings, then the timer with its eAFColor material C1, then the leaving fade.
+    if(timerFirst>topFirst)renderer.drawScreenMaterialQuadsInPlace(ui,m.base+topFirst,timerFirst-topFirst,0x00000000u,0xffffffffu);
+    if(timerEnd>timerFirst)renderer.drawScreenMaterialQuadsInPlace(ui,m.base+timerFirst,timerEnd-timerFirst,0x00000000u,view.timerColor1);
+    if(topFirst+topCount>timerEnd)renderer.drawScreenMaterialQuadsInPlace(ui,m.base+timerEnd,topFirst+topCount-timerEnd,0x00000000u,0xffffffffu);
 }
 }

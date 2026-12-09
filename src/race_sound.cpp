@@ -177,6 +177,7 @@ void RaceSound::begin(const Setup& s) {
  if (!sys.available()) return;
  active_ = true; paused_ = false; leaving_ = false; state_ = 0; countdown_ = 0; tick_ = 0; maxLap_ = 1; finished_ = false; rank_ = 1;
  goalVoice_[0] = goalVoice_[1] = goalVoice_[2] = 0;
+ goalSound_ = 0xFFFFFFFFu;
  localVoiceDropsSeen = layer_.localVoiceDrops.load(); localVoiceDumps = 0;
  alteration_ = 3; wasMega_ = wasStar_ = false; wobble_ = 0;
  alterVolume_ = fanfareVolume_ = bgmVolume_ = bgmPitch_ = 1; postedBgmVolume_ = postedBgmPitch_ = -1; postedSlot_ = -1;
@@ -400,7 +401,8 @@ void RaceSound::setRaceState(int n) {
  case 7:
   SoundSystem::instance().stopSlot(FanfareSlot, 0);
   fanfareVolume_ = 1;
-  bgm_.play(goalMusic(setup_.mode, rank_, setup_.racers), 0x1e);
+  goalSound_ = goalMusic(setup_.mode, rank_, setup_.racers);
+  bgm_.play(goalSound_, 0x1e);
   break;
  default: break;
  }

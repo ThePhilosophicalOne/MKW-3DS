@@ -91,6 +91,9 @@ COOK_STEPS=[
  ('race bottom screen',['{py}','tools/cook_race_map.py','--jobs','{jobs}'],['build/race-map/textures/race_minimap_ui.t3x']),
  # The SD build's archives index the finished package, so they come last.
  ('menu archive',['{py}','tools/pack_menu_assets.py'],[SD+'/menu.pak']),
+ # Staff ghosts: the disc's Race/TimeAttack/ghost1 (normal) and ghost2 (expert) RKGs, checked and listed.
+ ('staff ghosts',[['{py}','tools/extract_disc.py','{disc}','data/extracted','--prefix','Race/TimeAttack/'],
+                  ['{py}','tools/cook_staff_ghosts.py']],[SD+'/models/staff-ghosts.json']),
  ('race archive',['{py}','tools/pack_race_assets.py'],[SD+'/race.pak']),
 ]
 

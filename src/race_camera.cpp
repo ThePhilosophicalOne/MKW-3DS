@@ -395,8 +395,9 @@ void RaceCameraDirector::holdEye(const RaceCameraInput& in){
 void RaceCameraDirector::endStep(const RaceCameraInput& in){
  view_.eye=in.lookBack?in.chaseBackEye:eye_;
  view_.target=in.lookBack?target_+in.lookBackTarget:target_;
- // The KMP camera mover after the goal (Update: flag 4 needs no OOB hit).
- if(in.finished&&course_&&!(flags_&FlagOobHit))flags_|=FlagAuto;else flags_&=uint16_t(~FlagAuto);
+ // The KMP camera mover after the goal (Update: flag 4 needs no OOB hit); in a replay the TV
+ // cameras run whenever the switch selects them (+0x340 == 0), before the finish too.
+ if((in.replay?in.replayTv:in.finished)&&course_&&!(flags_&FlagOobHit))flags_|=FlagAuto;else flags_&=uint16_t(~FlagAuto);
  // The FOV eases toward the entry's FOV plus the boost add: 0.1 while a boost
  // adds, else 0.03 (0x80892308 / 0x80892338).
  if(!(flags_&FlagAuto))fov_+=(in.boostFov>0.f?.1f:.03f)*((in.boostFov+in.cameraFov)-fov_);
@@ -537,11 +538,14 @@ void RaceCameraDirector::stepAuto(const RaceCameraInput& in){
  auto& a=auto_;
  // The output starts from the race camera (Update wrote it before the mover).
  view_={eye_,target_,view_.fov};
- if(!a.done&&course_->goalCamera>=0){
+ // fn_1_9C880: the goal camera only once the player has finished (a replay's TV cameras run
+ // AREA cameras before); a watched ghost's replay never counts the hold, so the goal camera
+ // restarts every frame and AREA switches stay suppressed.
+ if(!a.done&&course_->goalCamera>=0&&in.finished){
   a.suppress=a.hold<GoalHoldFrames;
   if(!a.suppress)a.done=true;
   if(a.hold==0)switchCamera(in,course_->goalCamera,true);
-  ++a.hold;
+  if(!in.ghostReplay)++a.hold;
  }
  // Camera AREAs: a new area switches unless the goal camera holds.
  if(in.findArea){

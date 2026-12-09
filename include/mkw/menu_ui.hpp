@@ -3,6 +3,7 @@
 #include <mkw/credits.hpp>
 #include <mkw/unlock_page.hpp>
 #include <mkw/unlocks.hpp>
+#include <algorithm>
 #include <array>
 #include <vector>
 #include <cstdint>
@@ -29,7 +30,10 @@ enum class UiPage {Title,MainMenu,Mode,Character,Vehicle,Drift,Cup,Course,Confir
 // Licence and save actions main.cpp carries out (the save store, the 3DS Mii
 // picker applet): SelectLicense, PickMii, CreateLicense, ChangeMii,
 // EraseLicense, RecreateSave (corrupt page OK), StartWithoutSaving, ExitGame.
-enum class UiAction {None,StartRace,RestartRace,ResumeRace,Exit,SelectLicense,PickMii,CreateLicense,ChangeMii,EraseLicense,RecreateSave,StartWithoutSaving,ExitGame};
+// Release 2, Time Trial end menu (page 0x21, RaceMenuPage_onButtonFront 0x8085A0F4): RetryRace
+// (case 3: section 0x1F again, with the retail retry ghost), ViewReplay (case 4: section 0x2F).
+enum class UiAction {None,StartRace,RestartRace,ResumeRace,Exit,SelectLicense,PickMii,CreateLicense,ChangeMii,EraseLicense,RecreateSave,StartWithoutSaving,ExitGame,
+ RetryRace,ViewReplay};
 enum class UiSaveError {Corrupt,CannotSave};
 // One licence card (refreshLicenseControl, PAL 0x805EC4E8), filled by main.cpp
 // from the save store. trophy: 0 gold, 1 silver, 2 bronze, 3 none shown.
@@ -83,12 +87,30 @@ struct UiSelection {
  unsigned license=0,battleStage=0;bool teams=false,coinRunners=false;
  // Time Trials ghost page: 0 Race This Ghost, 1 Watch the Replay, 2 Solo.
  unsigned ghostChoice=2;
+ // The ghost list sheet raced or watched (GhostSelectPage +0x191C; main.cpp loads DATA's
+ // ghostList().entry(ghostIndex)->ref).
+ unsigned ghostIndex=0;
  // The class page's START switch (GPClassSelect fn_1_32F814, PAL 0x8083FBC8): one
  // shared state; it affects only the classes whose karts-and-bikes reward is
  // unlocked (50cc bit 30, 100cc bit 31), and START does nothing without either.
  bool mixedEngineTypes=false;
  bool operator==(const UiSelection&)const=default;
 };
+// One sheet of the Time Trial ghost list (GhostSelectPage 0x71) as GhostInfo shows it (fill
+// fn_1_D25B8, PAL 0x805E296C). main.cpp fills it from DATA's GhostEntry (time_trial_ghost.hpp).
+struct UiGhostEntry {
+ uint8_t course=0;                     // course_name: Common.bmg 0x2454 + retail course id
+ uint16_t min=0;uint8_t sec=0;uint16_t ms=0;   // time: Menu.bmg 0x17A4 (shown 99:59.999 when min >= 100)
+ uint8_t character=0,vehicle=0;        // chara / machine pictures (retail ids)
+ bool wheel=false;                     // handle (Wii Wheel icon): RKG controller 0
+ bool nintendo=false;                  // RKG type 0x25 / 0x26: the Nintendo logo, no flag
+ uint8_t country=0xFF;                 // nationality: picture "%03d" of RKG 0x34 (0xFF / missing: none)
+ bool isNew=false;                     // NewIcon group: NewShow (always false in the port, owner decision 5)
+ char name[32]={};                     // player: Common.bmg 0x251D with the RKG Mii name, UTF-8
+ bool operator==(const UiGhostEntry&)const=default;
+};
+// GhostList_init (0x805E2200) order, at most 38 sheets; course = the retail course id built for.
+struct UiGhostList {std::array<UiGhostEntry,38> entries{};unsigned count=0;unsigned course=~0u;};
 struct UiCharacterInfo {const char* name;unsigned retailId,weight;};
 // The first 24 entries are the cooked retail race roster. Mii identity models
 // require the separate profile-rendering path before they can enter a race.
@@ -116,9 +138,18 @@ inline constexpr const char* UiBattleStageNames[]={"Block Plaza","Delfino Pier",
 class MenuState {
 public:
  UiPage page=UiPage::Strap;UiSelection selection{};
- // The fastest usable ghost per course in milliseconds (0: none), filled in
- // by the race runtime before the Time Trial ghost page.
- std::array<uint32_t,32> ghostTimes{};
+ // Time Trials: the ghost list's size per catalog course (DATA ghostCounts(), 0 = the 0xC1D
+ // "no ghosts" popup), filled by main.cpp before the course page; and the chosen course's
+ // list, owned by main.cpp, set before the ghost page is composed (nullptr: no sheet).
+ std::array<uint8_t,32> ghostCounts{};
+ const UiGhostList* ghosts=nullptr;
+ // GhostSelectPage: the sheet shown (+0x191C) and the slide of the two GhostInfo controls
+ // (onRight 0x8063A1A4 / fn_1_129EF0: SlideOutTo* + SlideInFrom*, 11 frames; input waits for
+ // both to finish). ghostSlideFrom = the sheet sliding out, -1 none.
+ unsigned ghostIndex=0,ghostSlideAge=0;int ghostSlideFrom=-1;bool ghostSlideRight=false;
+ static constexpr unsigned GhostSlideFrames=11;
+ bool ghostSliding()const{return ghostSlideFrom>=0&&ghostSlideAge<GhostSlideFrames;}
+ unsigned ghostCount()const{return ghosts?std::min<unsigned>(ghosts->count,unsigned(ghosts->entries.size())):0u;}
  unsigned cursor=0,age=0,focusAge=0;bool unavailable=false;
  // Save and licence pages: the four cards, the page's error kind, and the
  // Mii picked for a new or changed licence (its name for BMG 0x83F/0x840).
@@ -195,7 +226,7 @@ public:
  unsigned engineClassMovie(unsigned slot)const;
  // The Time Trials page after the course: the ghost list, or the no-ghost
  // popup (TimeAttackBackPage_onReady, PAL 0x806393C8) when the list is empty.
- UiPage ghostPage()const{return ghostTimes[selection.course%ghostTimes.size()]?UiPage::Ghost:UiPage::NoGhosts;}
+ UiPage ghostPage()const{return ghostCounts[selection.course%ghostCounts.size()]?UiPage::Ghost:UiPage::NoGhosts;}
  // The race runtime starts races with all 24 retail drivers and all twelve
  // machines each. Other choices stay browsable, but accepting one reports
  // "Not available" on its own page rather than at the final confirmation.

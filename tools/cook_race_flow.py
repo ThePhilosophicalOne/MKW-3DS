@@ -148,9 +148,10 @@ def parse_layout(path):
     return {'textures': textures, 'fonts': fonts, 'materials': materials, 'panes': panes, 'groups': groups}
 
 
-def controller_clips(control, layout, anim_dir):
+def controller_clips(control, layout, anim_dir, groups=None):
     """BRCTR animation groups; each clip keeps only the tracks of its group's
-    panes and their materials (UIAnimator binding)."""
+    panes and their materials (UIAnimator binding). groups: the group indices
+    to keep (default all)."""
     d = control.read_bytes()
     offset, _, strings = struct.unpack_from('>3H', d, 12)
     count = struct.unpack_from('>H', d, offset + 2)[0]
@@ -159,6 +160,8 @@ def controller_clips(control, layout, anim_dir):
     material_index = {m['name']: i for i, m in enumerate(layout['materials'])}
     clips = []
     for g in range(count):
+        if groups is not None and g not in groups:
+            continue
         group, panes, first, length = struct.unpack_from('>4H', d, offset + 8 + g * 8)
         group, panes = string(d, strings + group), string(d, strings + panes)
         members = set(layout['groups'][panes])
@@ -603,6 +606,350 @@ def cook_demo(out, manifest, header):
     manifest['demo'] = {'textures': textures, 'sources': {p.relative_to(ROOT).as_posix(): digest(p) for p in sources}}
 
 
+def bmg_template(path, ident):
+    """One BMG message as a printf template for the race-flow text drawer: a name
+    argument (control group 2, type 0x00 or 0x12) becomes %s, a number (type 0x10:
+    u16 argument index, u16 minimum digits) %0Nu, in argument order. Anything else
+    raises, so a changed message cannot draw wrongly."""
+    d = path.read_bytes()
+    offset, blocks = 32, {}
+    for _ in range(struct.unpack_from('>I', d, 12)[0]):
+        blocks[d[offset:offset + 4]] = offset
+        offset += struct.unpack_from('>I', d, offset + 4)[0]
+    info, strings = blocks[b'INF1'], blocks[b'DAT1'] + 8
+    count, stride = struct.unpack_from('>HH', d, info + 8)
+    for index in range(count):
+        if struct.unpack_from('>I', d, blocks[b'MID1'] + 16 + index * 4)[0] != ident:
+            continue
+        at = strings + struct.unpack_from('>I', d, info + 16 + index * stride)[0]
+        text, numbers = '', []
+        while d[at:at + 2] != b'\0\0':
+            if d[at:at + 2] == b'\0\x1a':
+                size, group, kind = d[at + 2], d[at + 3], struct.unpack_from('>H', d, at + 4)[0]
+                if group == 2 and kind in (0, 0x12):
+                    text += '%s'
+                elif group == 2 and kind == 0x10 and size == 10:
+                    argument, digits = struct.unpack_from('>HH', d, at + 6)
+                    numbers.append(argument)
+                    text += f'%0{digits}u' if digits else '%u'
+                elif group == 1 and kind == 0 and size == 8:
+                    text += chr(struct.unpack_from('>H', d, at + 6)[0])   # picture-font glyph
+                else:
+                    raise ValueError(f'BMG {ident:#x}: unsupported control {d[at + 3:at + size].hex()}')
+                at += size
+                continue
+            c = d[at:at + 2].decode('utf-16be')
+            if c == '%':
+                raise ValueError(f'BMG {ident:#x}: literal %')
+            text += c
+            at += 2
+        if numbers != list(range(len(numbers))):
+            raise ValueError(f'BMG {ident:#x}: number arguments out of order')
+        return text
+    raise ValueError(f'BMG {ident:#x} missing in {path}')
+
+
+def controller_clips_of(control, layout, anim_dir, wanted):
+    """controller_clips for the BRCTR groups named in `wanted` only (time_number binds
+    texture-pattern groups, RLTP, which the drawer replaces by digit rectangles)."""
+    d = control.read_bytes()
+    offset, _, strings = struct.unpack_from('>3H', d, 12)
+    count = struct.unpack_from('>H', d, offset + 2)[0]
+    keep = []
+    for g in range(count):
+        group, _, first, length = struct.unpack_from('>4H', d, offset + 8 + g * 8)
+        if string(d, strings + group) in wanted:
+            keep.append(g)
+    clips = controller_clips(control, layout, anim_dir, groups=keep)
+    return clips
+
+
+def brctr_flags(control):
+    """Per variant: (name, animated flag, delay) from the BRCTR variant records."""
+    d = control.read_bytes()
+    table, strings = struct.unpack_from('>2H', d, 14)
+    count = struct.unpack_from('>H', d, table + 2)[0]
+    result = {}
+    for i in range(count):
+        name, _, enabled, _, delay = struct.unpack_from('>4Hf', d, table + 12 + i * 60)
+        result[string(d, strings + name)] = (bool(enabled), delay)
+    return result
+
+
+def cook_time_attack(out, manifest, header):
+    """Time Trial end pages (Release 2, findings/r2_pages_plan.md) and the replay pause pages:
+    splits page 0x2D (game_image time_number / newrecord / GhostMessage), top-times board 0x2E
+    (result ResultTA rows), end menu 0x21 (AfterMenuTimeAttack), replay pauses 0x39
+    (PauseMenuReplayTA) and 0x1F (PauseMenuGhostWatch), quit confirmation 0x2C
+    (AfterMenuEndConfirm + RaceMessageWindow). Text is drawn at runtime from a Latin
+    kart_kanji_font atlas (the licence name and the times change per run)."""
+    from PIL import Image
+    from menu_layout import render_layout
+    sources = []
+    race, race_u = UI / 'Race', UI / 'Race_U'
+    result_dir, button_dir, image_dir = race / 'result', race / 'button', race / 'game_image'
+    race_bmg, common_bmg = race_u / 'message/Race.bmg', race_u / 'message/Common.bmg'
+    sources += [race_bmg, common_bmg]
+    textures = []
+    def add(name, image, fmt):
+        textures.append(texture_file(image, name, out, fmt))
+        return len(textures) - 1
+
+    # --- the board rows: ResultTA over position_12players_time_attack, the VS rows' textures ---
+    ta_row = parse_layout(result_dir / 'blyt/position_12players_time_attack.brlyt')
+    ta_clips = controller_clips(result_dir / 'ctrl/ResultTA.brctr', ta_row, result_dir / 'anim')
+    ta_variants = controller_variants(result_dir / 'ctrl/ResultTA.brctr')
+    sources += [result_dir / 'blyt/position_12players_time_attack.brlyt', result_dir / 'ctrl/ResultTA.brctr']
+    sources += sorted({c['source'] for c in ta_clips})
+    if [ta_variants[f'rank{i + 1}']['delay'] for i in range(6)] != [0, 5, 10, 15, 20, 25]:
+        raise ValueError('ResultTA delays changed: update RaceResultsFlow::TTBoardMaxDelay / rowSlideStarts')
+    # --- CtrlRaceTime: time_number over game_image_number (Race_U), digits as atlas rectangles ---
+    number = parse_layout(race_u / 'game_image/blyt/game_image_number.brlyt')
+    number_clips = controller_clips_of(image_dir / 'ctrl/time_number.brctr', number, race_u / 'game_image/anim', {'eAFColor'})
+    time_variants = controller_variants(image_dir / 'ctrl/time_number.brctr')
+    time_flags = brctr_flags(image_dir / 'ctrl/time_number.brctr')
+    sources += [race_u / 'game_image/blyt/game_image_number.brlyt', image_dir / 'ctrl/time_number.brctr',
+                race_u / 'game_image/blyt/time_number_texture.brlyt']
+    sources += sorted({c['source'] for c in number_clips})
+    if [time_flags[n][1] for n in ('CtrlRaceTime_1', 'CtrlRaceTimeLap1', 'CtrlRaceTimeLap2', 'CtrlRaceTimeLap3')] != [0, 1, 2, 4]:
+        raise ValueError('time_number delays changed: update RaceResultsFlow::SplitsMaxDelay')
+    # time_number's picture substitution (brctr string table): set_p <- time_number_texture
+    # Picture_03 (TIME) / _02 (LAP1) / _01 (LAP2) / _00 (LAP3).
+    ctrl_strings = [s.decode('latin-1') for s in (image_dir / 'ctrl/time_number.brctr').read_bytes().split(b'\0')]
+    expected = ['CtrlRaceTime_1', 'set_p', 'Picture_03', 'CtrlRaceTimeLap1', 'Picture_02', 'CtrlRaceTimeLap2', 'Picture_01',
+                'CtrlRaceTimeLap3', 'Picture_00']
+    tail = [s for s in ctrl_strings if s in expected]
+    if tail[:len(expected)] != expected:
+        raise ValueError('time_number picture substitution changed: ' + repr(tail))
+    labels = parse_layout(race_u / 'game_image/blyt/time_number_texture.brlyt')
+    label_textures = {p['name']: labels['materials'][p['material']]['texture'] for p in labels['panes'] if p['kind'] == 1}
+    label_files = [label_textures[n] for n in ('Picture_03', 'Picture_02', 'Picture_01', 'Picture_00')]   # TIME, LAP1-3
+    timg = race_u / 'game_image/timg'
+    pieces = [f'tt_d_number_3d_0{i}.tpl' for i in range(10)] + ['tt_d_number_3d_coron.tpl', 'tt_d_number_3d_coron_00.tpl'] + label_files
+    sources += [timg / n for n in pieces]
+    images = {i: decode_tpl(timg / n) for i, n in enumerate(pieces)}
+    digit_atlas, digit_rects = pack_atlas(images)
+    # The panes are 32 x 32 units (labels 240 x 40 at 0.7): half the TPL resolution is screen size.
+    digits = add('flow_tt_digits', digit_atlas.resize((digit_atlas.width // 2, digit_atlas.height // 2), Image.Resampling.LANCZOS), 'rgba8')
+    pane_names = [p['name'] for p in number['panes']]
+    digit_pane = {'race_null': 0, 'time_01': 1, 'time_02': 2, 'time_03': 3, 'time_04': 4, 'time_05': 5, 'time_06': 6}
+    static_pane = {'coron00': 10, 'coron01': 11}   # their materials' coron / coron_00 pictures
+    for name, piece in static_pane.items():
+        material = number['materials'][number['panes'][pane_names.index(name)]['material']]['texture']
+        if material != pieces[piece]:
+            raise ValueError(f'game_image_number {name} uses {material}')
+    # --- NEW RECORD: new_record (rodan font, BMG 0x4BB keeps the layout's font: attribute 0) ---
+    record = parse_layout(image_dir / 'blyt/new_record.brlyt')
+    record_clips = controller_clips(image_dir / 'ctrl/newrecord.brctr', record, image_dir / 'anim')
+    record_flags = brctr_flags(image_dir / 'ctrl/newrecord.brctr')
+    record_pose = controller_variants(image_dir / 'ctrl/newrecord.brctr')['NewRecord']
+    sources += [image_dir / 'blyt/new_record.brlyt', image_dir / 'ctrl/newrecord.brctr'] + sorted({c['source'] for c in record_clips})
+    # --- GhostMessage: live_message (one text box) ---
+    live = parse_layout(image_dir / 'blyt/live_message.brlyt')
+    live_pose = controller_variants(image_dir / 'ctrl/GhostMessage.brctr')['GhostMessage']
+    sources += [image_dir / 'blyt/live_message.brlyt', image_dir / 'ctrl/GhostMessage.brctr']
+    # --- page 0x2C: RaceMessageWindow (race_message_half, a window pane: baked once) ---
+    window_path = image_dir / 'blyt/race_message_half.brlyt'
+    window = parse_layout(window_path)
+    window_pose = controller_variants(image_dir / 'ctrl/RaceMessageWindow.brctr')['MessageWindow']
+    seen = []
+    window_image, window_rect, _ = render_layout(window_path, seen.append, exclude=('text',), aspect_scale=(1, 1),
+                                                 bounds=(-304, -228, 304, 228), window_frames=True)
+    bbox = window_image.getbbox()
+    window_image = window_image.crop(bbox)
+    window_rect = [window_rect[0] + bbox[0], window_rect[1] + bbox[1], window_rect[0] + bbox[2], window_rect[1] + bbox[3]]
+    sources += [window_path, image_dir / 'ctrl/RaceMessageWindow.brctr'] + [Path(p) for p in seen if Path(p) != window_path]
+    # Half resolution, top-left in a power-of-two canvas (FlowTTWindowUV = the used part).
+    half = window_image.resize((max(1, window_image.width // 2), max(1, window_image.height // 2)), Image.Resampling.LANCZOS)
+    canvas = Image.new('RGBA', tuple(max(8, 1 << (v - 1).bit_length()) for v in half.size))
+    canvas.paste(half, (0, 0))
+    window_uv = (half.width / canvas.width, half.height / canvas.height)
+    window_tex = add('flow_tt_window', canvas, 'rgba8')
+    window_text = next(p for p in window['panes'] if p['name'] == 'text')
+    # --- button lists (common_w004_menu, the existing FlowButtonLayout) ---
+    def poses(control, names, messages):
+        variants = controller_variants(button_dir / f'ctrl/{control}.brctr')
+        sources.append(button_dir / f'ctrl/{control}.brctr')
+        for n, m in zip(names, messages):
+            if variants[n]['message'] != m:
+                raise ValueError(f'{control} {n}: message {variants[n]["message"]:#x}, expected {m:#x}')
+        return [variants[n] for n in names]
+    # Page 0x21 in screen order; ids {3,8,5,6,4,1} (vtable 0x808BD918 +0x70).
+    tt_menu = poses('AfterMenuTimeAttack', ['ButtonRestart', 'ButtonChangeCourse', 'ButtonChangeCharacter', 'ButtonReplay',
+                                            'ButtonRanking', 'ButtonQuit'], [0x3F3, 0x3ED, 0x3EE, 0x3F4, 0x3F7, 0x3EC])
+    if max(v['delay'] for v in tt_menu) != 7:
+        raise ValueError('AfterMenuTimeAttack delays changed: update RaceResultsFlow::TTMenuMaxDelay')
+    replay_ta = poses('PauseMenuReplayTA', ['ButtonContinueReplay', 'ButtonRestartReplay', 'ButtonQuitReplay'], [0x3F5, 0x3F6, 0x3FD])
+    ghost_watch = poses('PauseMenuGhostWatch', ['ButtonContinue', 'ButtonRestart', 'ButtonBattleGhost', 'ButtonQuit'],
+                        [0x404, 0x406, 0x3FE, 0x405])
+    confirm = poses('AfterMenuEndConfirm', ['ButtonConfirmContinue', 'ButtonConfirmQuit'], [0x3E9, 0x3EA])
+    for page, values, top in ((0x39, replay_ta, 3), (0x1F, ghost_watch, 5), (0x2C, confirm, 4)):
+        if max(v['delay'] for v in values) != top:
+            raise ValueError(f'page {page:#x} delays changed: update RaceReplayPause::maxDelay')
+
+    # --- texts (Race_U Race.bmg / Common.bmg) ---
+    race_text = lambda i: bmg_template(race_bmg, i)
+    texts = {
+        'positions': [race_text(0x515 + i) for i in range(5)], 'bestLap': race_text(0x4BD),
+        'time': race_text(0x578), 'noTime': race_text(0x579),
+        'ghostSaved': race_text(0x45B), 'ghostFailed': race_text(0x45C), 'expert': race_text(0x461),
+        'quitQuestion': race_text(0x44D),
+        'ttMenu': [race_text(i) for i in (0x3F3, 0x3ED, 0x3EE, 0x3F4, 0x3F7, 0x3EC)],
+        'replayTA': [race_text(i) for i in (0x3F5, 0x3F6, 0x3FD)],
+        'ghostWatch': [race_text(i) for i in (0x404, 0x406, 0x3FE, 0x405)],
+        'confirm': [race_text(i) for i in (0x3E9, 0x3EA)],
+        'record': race_text(0x4BB),
+        'wheel': bmg_template(common_bmg, 0x25F2),
+        # fn_1_32312C (0x808334E0): kart 0x238C + id, bike 0x23AC + id (ids 18..35).
+        'vehicles': [bmg_template(common_bmg, 0x238C + i if i < 18 else 0x23AC + i) for i in range(36)],
+        # The port's own notice (menu_ui.cpp notice()), for Check Rankings (owner decision 1).
+        'notAvailable': 'Not available',
+    }
+    if texts['time'] != '%02u:%02u.%03u' or texts['noTime'] != '--:--.---' or texts['ghostSaved'].count('%s') != 1:
+        raise ValueError('Time Trial message formats changed: ' + repr((texts['time'], texts['noTime'], texts['ghostSaved'])))
+    if texts['wheel'] != '':
+        raise ValueError('Common.bmg 0x25F2 is no longer the Wii Wheel glyph F064')
+    # --- one LA4 atlas: kart_kanji_font Latin text, the extension font's wheel, the rodan NEW RECORD ---
+    latin = [chr(c) for c in [*range(0x20, 0x7F), *range(0xA1, 0x100), 0x2018, 0x2019, 0x201C, 0x201D, 0x2026, 0x2013, 0x2014]]
+    kanji_path, extension_path, rodan_path = (UI / f'Font/{n}.brfnt' for n in ('kart_kanji_font', 'tt_kart_extension_font', 'tt_kart_font_rodan_ntlg_pro_b'))
+    sources += [kanji_path, extension_path, rodan_path]
+    kanji_info, kanji = font_glyphs_available(kanji_path, latin)
+    used = ''.join([*texts['positions'], texts['bestLap'], texts['time'] % (1, 2, 3), texts['noTime'], texts['ghostSaved'],
+                    texts['ghostFailed'], texts['expert'], texts['quitQuestion'], *texts['ttMenu'], *texts['replayTA'],
+                    *texts['ghostWatch'], *texts['confirm'], *texts['vehicles'], texts['notAvailable']]).replace('\n', '')
+    missing = sorted({c for c in used if c not in kanji})
+    if missing:
+        raise ValueError('Time Trial texts need glyphs outside the Latin atlas: ' + repr(missing))
+    wheel_info, wheel = font_glyphs(extension_path, '')
+    rodan_info, rodan = font_glyphs(rodan_path, texts['record'].replace(' ', '') + ' ')
+    atlas_images = {('k', c): g['image'] for c, g in kanji.items()}
+    atlas_images.update({('w', c): g['image'] for c, g in wheel.items()})
+    atlas_images.update({('r', c): g['image'] for c, g in rodan.items()})
+    text_atlas, text_rects = pack_atlas(atlas_images)
+    # Race text is 12-20 pixels tall on the 400x240 screen: half the BRFNT resolution is
+    # sharp there at a quarter of the memory. Glyph rectangles stay in full-resolution
+    # atlas pixels (FlowFont atlasW/atlasH), so the UVs are unchanged.
+    text_tex = add('flow_tt_text', text_atlas.resize((text_atlas.width // 2, text_atlas.height // 2), Image.Resampling.LANCZOS), 'la4')
+
+    def font_table(key, prefix, info, glyphs):
+        header.append(f'inline constexpr FlowGlyph Flow{prefix}Glyphs[]={{')
+        for c in sorted(glyphs):
+            x, y, _, _ = text_rects[(key, c)]
+            g = glyphs[c]
+            header.append(f'    {{char16_t(0x{ord(c):x}),{x},{y},{g["width"]},{g["left"]},{g["advance"]}}},')
+        header.append('};')
+        header.append(f'inline constexpr FlowFont Flow{prefix}Font{{{FlowTimeTrialBase + text_tex},{text_atlas.width},{text_atlas.height},'
+                      f'{info["cellH"]},{info["width"]},{info["height"]},{info["linefeed"]},Flow{prefix}Glyphs,{len(glyphs)}}};')
+
+    def cstr(text):
+        return json.dumps(text, ensure_ascii=False)
+
+    header += [
+        '// Time Trial end pages and replay pause pages (tools/cook_race_flow.py cook_time_attack).',
+        '// FlowTimeTrialTextures: batches use FlowDrawer::TimeTrialTextureBase + index.',
+        f'inline constexpr std::array<const char*,{len(textures)}> FlowTimeTrialTextures{{{{{",".join(chr(34) + t + chr(34) for t in textures)}}}}};',
+        f'inline constexpr int8_t FlowTTDigitsTexture={digits},FlowTTWindowTexture={window_tex},FlowTTTextTexture={text_tex};',
+    ]
+    font_table('k', 'TTText', kanji_info, kanji)
+    font_table('w', 'TTWheel', wheel_info, wheel)
+    font_table('r', 'TTRecord', rodan_info, rodan)
+    # Digit atlas rectangles (full-resolution pixels; atlas size below): 0-9 digits, 10 coron,
+    # 11 coron_00, 12 TIME, 13 LAP1, 14 LAP2, 15 LAP3.
+    header.append(f'inline constexpr uint16_t FlowTTDigitAtlas[2]={{{digit_atlas.width},{digit_atlas.height}}};')
+    header.append('inline constexpr std::array<std::array<uint16_t,4>,16> FlowTTDigitRects{{' +
+                  ','.join('{{' + ','.join(str(v) for v in digit_rects[i]) + '}}' for i in range(16)) + '}};')
+    header.append('// game_image_number panes: digit place (min tens, min units, sec tens, sec units, ms x3) or -1;')
+    header.append('// fixed picture (FlowTTDigitRects index, 16 = the variant label) or -1.')
+    header.append('inline constexpr int8_t FlowTTPaneDigit[]={' + ','.join(str(digit_pane.get(n, -1)) for n in pane_names) + '};')
+    header.append('inline constexpr int8_t FlowTTPaneRect[]={' + ','.join(
+        str(static_pane.get(n, 16 if n == 'set_p' else -1)) for n in pane_names) + '};')
+    # Controls of the splits page (TimeAttackSplitsPage fn_1_345570): CtrlRaceTime_1, Lap1-3.
+    header.append('// time_number CtrlRaceTime_1, CtrlRaceTimeLap1..3 (16:9 pose, brctr start frame = slide delay).')
+    header.append('inline constexpr std::array<FlowControl,4> FlowTTTimes{{' + ','.join(
+        f'{{{f(time_variants[n]["x"])},{f(time_variants[n]["y"])},{f(time_variants[n]["sx"])},{f(time_variants[n]["sy"])},{f(time_flags[n][1])}}}'
+        for n in ('CtrlRaceTime_1', 'CtrlRaceTimeLap1', 'CtrlRaceTimeLap2', 'CtrlRaceTimeLap3')) + '}};')
+    def control_line(name, v, flags=True):
+        return f'inline constexpr FlowControl {name}{{{f(v["x"])},{f(v["y"])},{f(v["sx"])},{f(v["sy"])},{f(v["delay"])}}};'
+    header.append(control_line('FlowTTRecordControl', record_pose))
+    header.append(f'inline constexpr bool FlowTTRecordSlides={str(record_flags["NewRecord"][0]).lower()}; // newrecord: animate flag 0')
+    header.append(control_line('FlowTTGhostMessageControl', live_pose))
+    header.append(control_line('FlowTTMessageWindowControl', window_pose))
+    header.append('// race_message_half baked without its text (layout units, y down; at the MessageWindow pose).')
+    header.append('inline constexpr float FlowTTWindowRect[4]={' + ','.join(f(v) for v in window_rect) + '};')
+    header.append(f'inline constexpr float FlowTTWindowUV[2]={{{f(window_uv[0])},{f(window_uv[1])}}};')
+    v = window_text['values']
+    header.append('// race_message_half "text": x, y, w, h, font width, font height (text position centre).')
+    header.append(f'inline constexpr float FlowTTWindowText[6]={{{f(v[0])},{f(v[1])},{f(v[8])},{f(v[9])},{f(window_text["font"][0])},{f(window_text["font"][1])}}};')
+    # Its text: vertex colours (top, bottom) and material C0 / C1 (lerp(C0, C1, glyph) x vertex).
+    material = window['materials'][window_text['material']]
+    header.append(f'inline constexpr uint32_t FlowTTWindowTextColor[2]={{0x{rgba(window_text["vertex"][0]):08x}u,0x{rgba(window_text["vertex"][2]):08x}u}};')
+    header.append('inline constexpr int16_t FlowTTWindowTextMaterial[2][4]={{' + ','.join(str(c) for c in material['c0']) + '},{' +
+                  ','.join(str(c) for c in material['c1']) + '}};')
+    header.append('inline constexpr std::array<FlowControl,6> FlowTTRows{{' + ','.join(
+        f'{{{f(ta_variants[f"rank{i + 1}"]["x"])},{f(ta_variants[f"rank{i + 1}"]["y"])},{f(ta_variants[f"rank{i + 1}"]["sx"])},'
+        f'{f(ta_variants[f"rank{i + 1}"]["sy"])},{f(ta_variants[f"rank{i + 1}"]["delay"])}}}' for i in range(6)) + '}};')
+    def buttons(name, values):
+        header.append(f'inline constexpr std::array<FlowControl,{len(values)}> {name}{{{{' + ','.join(
+            f'{{{f(v["x"])},{f(v["y"])},{f(v["sx"])},{f(v["sy"])},{f(v["delay"])}}}' for v in values) + '}};')
+    buttons('FlowTTMenuButtons', tt_menu)
+    buttons('FlowReplayTAButtons', replay_ta)
+    buttons('FlowGhostWatchButtons', ghost_watch)
+    buttons('FlowConfirmButtons', confirm)
+    def strings(name, values):
+        header.append(f'inline constexpr std::array<const char*,{len(values)}> {name}{{{{' + ','.join(cstr(t) for t in values) + '}};')
+    strings('FlowTTPositionText', texts['positions'])
+    strings('FlowTTMenuText', texts['ttMenu'])
+    strings('FlowReplayTAText', texts['replayTA'])
+    strings('FlowGhostWatchText', texts['ghostWatch'])
+    strings('FlowConfirmText', texts['confirm'])
+    strings('FlowVehicleNames', texts['vehicles'])
+    for key, name in (('bestLap', 'FlowTTBestLapText'), ('time', 'FlowTTTimeFormat'), ('noTime', 'FlowTTNoTimeText'),
+                      ('ghostSaved', 'FlowTTGhostSavedFormat'), ('ghostFailed', 'FlowTTGhostFailedText'),
+                      ('expert', 'FlowTTExpertText'), ('quitQuestion', 'FlowTTQuitQuestionText'), ('record', 'FlowTTRecordText'),
+                      ('notAvailable', 'FlowTTNotAvailableText')):
+        header.append(f'inline constexpr const char* {name}={cstr(texts[key])};')
+    header.append('inline constexpr char16_t FlowTTWheelGlyph=0xf064; // Common.bmg 0x25F2')
+    texture_slot.layout = 'position_12players_time_attack'
+    emit_layout('FlowResultTA', ta_row, ta_clips, texture_slot, header)
+    texture_slot.layout = 'game_image_number'
+    texture_slot.digits = digits
+    emit_layout('FlowTime', number, number_clips, texture_slot, header)
+    emit_layout('FlowRecord', record, record_clips, lambda name: -1, header)
+    emit_layout('FlowGhostMessage', live, [], lambda name: -1, header)
+    manifest['timeAttack'] = {'textures': textures, 'sources': {p.relative_to(ROOT).as_posix(): digest(p) for p in sorted(set(sources))}}
+
+
+# Batch texture indices of the Time Trial set (race_flow_draw.hpp FlowDrawer::TimeTrialTextureBase).
+FlowTimeTrialBase = 16
+
+
+def font_glyphs_available(path, characters):
+    """font_glyphs for the characters the BRFNT maps (CMAP), skipping the others."""
+    d = path.read_bytes()
+    available = set()
+    for tag, _, s in sections(d):
+        if tag == b'CMAP':
+            first, last, kind = struct.unpack_from('>3H', d, s)
+            if kind == 0:
+                available.update(range(first, last + 1))
+            elif kind == 1:
+                available.update(i for i in range(first, last + 1) if struct.unpack_from('>H', d, s + 12 + 2 * (i - first))[0] != 0xFFFF)
+            else:
+                n = struct.unpack_from('>H', d, s + 12)[0]
+                available.update(struct.unpack_from('>H', d, s + 14 + 4 * i)[0] for i in range(n))
+    return font_glyphs(path, [c for c in characters if ord(c) in available])
+
+
+def texture_slot(name):
+    """Material texture -> batch texture for the Time Trial layouts (the board rows reuse
+    the VS rows' FlowResultTextures; time_number's pictures are replaced per pane)."""
+    if texture_slot.layout == 'position_12players_time_attack':
+        return {'tt_mario_64x64.tpl': 3, 'tt_pattern_chek_32x32_alpha.tpl': 1, 'tt_pattern_chek_bokashi_32x32.tpl': 0}[name]
+    if texture_slot.layout == 'game_image_number':
+        return FlowTimeTrialBase + texture_slot.digits
+    raise ValueError('texture_slot: ' + str(texture_slot.layout))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, default=ROOT / 'build/race-flow')
@@ -614,6 +961,7 @@ def main():
               '#pragma once', '#include <array>', '#include <cstdint>', 'namespace mkw {']
     cook_wipe(out, manifest, header)
     cook_results(out, manifest, header)
+    cook_time_attack(out, manifest, header)
     cook_demo(out, manifest, header)
     header.append('}')
     (ROOT / 'include/mkw/race_flow_layout.hpp').write_text('\n'.join(header) + '\n')

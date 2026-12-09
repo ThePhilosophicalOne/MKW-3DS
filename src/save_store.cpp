@@ -16,6 +16,11 @@ constexpr unsigned Name = 0x14, Mii = 0x28, Flags = 0x30, Drift = 0xEA, Races = 
                    FirstPlaces = 0xDC, OfflineWins = 0x88, OfflineLosses = 0x8C, WfcWins = 0x98, WfcLosses = 0x9C,
                    Characters = 0xEC, Vehicles = 0x11E, CourseCounts = 0x166, StageCounts = 0x1A6,
                    Cups = 0x1C0, Times = 0xDC0;
+// SaveManager_readLicense (PAL 0x80544D40) / saveGhostAsync (0x8054A048) /
+// fn_1_38BD0 (0x80548F84): bit = save slot. +0x04 personal-best ghost present,
+// +0x0C ghost to send, +0x10 course record to send (both sent and cleared only
+// by the dead WiiConnect24 upload, fn_1_159958 PAL 0x80669D0C).
+constexpr unsigned PbGhosts = 0x04, GhostsToSend = 0x0C, RecordsToSend = 0x10;
 // Port marker in a Time Trial entry's reserved tail (0x52-0x5F, zero in retail):
 // the time came from best-times.bin without a ghost naming its driver.
 constexpr unsigned UnknownDriverByte = 0x5F;
@@ -165,10 +170,27 @@ TimeRecord readEntry(const std::uint8_t* e)
     r.driverUnknown = e[UnknownDriverByte] != 0;
     return r;
 }
-void writeEntry(std::uint8_t* e, const TimeRecord& r)
+// CRC-16-CCITT (XModem), as RFL store data closes its 0x4A bytes.
+unsigned crc16(const std::uint8_t* p, std::size_t n)
 {
-    // The 0x4A Mii block and its CRC-16 stay zero: the 3DS has no Wii Mii data.
+    unsigned c = 0;
+    while (n--) {
+        c ^= unsigned(*p++) << 8;
+        for (int b = 0; b < 8; ++b) c = (c & 0x8000 ? c << 1 ^ 0x1021 : c << 1) & 0xFFFF;
+    }
+    return c;
+}
+// licence: the RKPD block whose Mii drove the run (null: no Mii, block zero).
+void writeEntry(std::uint8_t* e, const TimeRecord& r, const std::uint8_t* licence = nullptr)
+{
     std::memset(e, 0, 0x60);
+    // The driver's Mii (RFL store data 0x4A + CRC-16), as fn_1_34577C copies
+    // the player's Mii: the 3DS knows only its name (+0x02) and ID (+0x18).
+    if (licence && !std::all_of(licence + Mii, licence + Mii + 8, [](std::uint8_t c) { return c == 0; })) {
+        std::memcpy(e + 0x02, licence + Name, 20);
+        std::memcpy(e + 0x18, licence + Mii, 8);
+        put16(e + 0x4A, crc16(e, 0x4A));
+    }
     put32(e + 0x4C, packTime(r.ms) | std::uint32_t(r.vehicle & 0x3F) << 2);
     e[0x50] = std::uint8_t(0x80 | (r.character & 0x7F));
     e[0x51] = std::uint8_t((r.controller & 7) << 5);
@@ -474,9 +496,51 @@ int SaveStore::recordTime(unsigned course, const TimeRecord& r)
     for (int i = 4; i > rank; --i) std::memcpy(base + i * 0xC00, base + (i - 1) * 0xC00, 0x60);
     TimeRecord w = r;
     w.valid = true;
-    writeEntry(base + unsigned(rank) * 0xC00, w);
+    std::uint8_t* p = license(unsigned(current_));
+    writeEntry(base + unsigned(rank) * 0xC00, w, p);
+    // fn_1_38BD0 (PAL 0x80548F84): a new course record also sets the RKPD +0x10
+    // bit (the record waits to be sent over WiiConnect24).
+    if (rank == 0) put32(p + RecordsToSend, be32(p + RecordsToSend) | std::uint32_t(1) << slot);
     markDirty();
     return rank;
+}
+int SaveStore::leaderboardSlot(unsigned course, std::uint32_t ms) const
+{
+    const int slot = saveSlotForCourse(course);
+    if (current_ < 0 || slot < 0 || !ms || ms >= 128u * 60000u) return -1;
+    for (unsigned i = 0; i < 5; ++i) {
+        const TimeRecord old = readEntry(license(unsigned(current_)) + Times + i * 0xC00 + unsigned(slot) * 0x60);
+        if (!old.valid || faster(ms, old.ms)) return int(i);
+    }
+    return -1;
+}
+TimeRecord SaveStore::licenseTimeRecord(unsigned slot, unsigned course, unsigned rank) const
+{
+    const int entry = saveSlotForCourse(course);
+    if (!occupied(slot) || entry < 0 || rank > 5) return {};
+    return readEntry(license(slot) + Times + rank * 0xC00 + unsigned(entry) * 0x60);
+}
+MiiId SaveStore::miiId(unsigned slot) const
+{
+    MiiId id{};
+    if (occupied(slot)) std::memcpy(id.data(), license(slot) + Mii, id.size());
+    return id;
+}
+bool SaveStore::pbGhost(unsigned slot, unsigned course) const
+{
+    const int entry = saveSlotForCourse(course);
+    return occupied(slot) && entry >= 0 && (be32(license(slot) + PbGhosts) >> entry & 1);
+}
+void SaveStore::setPbGhost(unsigned slot, unsigned course)
+{
+    const int entry = saveSlotForCourse(course);
+    if (!occupied(slot) || entry < 0) return;
+    std::uint8_t* p = license(slot);
+    const std::uint32_t bit = std::uint32_t(1) << entry;
+    bool changed = false;
+    for (unsigned offset : {PbGhosts, GhostsToSend})
+        if (!(be32(p + offset) & bit)) { put32(p + offset, be32(p + offset) | bit); changed = true; }
+    if (changed) markDirty();
 }
 bool SaveStore::recordBestLap(unsigned course, const TimeRecord& r)
 {
@@ -487,7 +551,7 @@ bool SaveStore::recordBestLap(unsigned course, const TimeRecord& r)
     if (old.valid && !faster(r.ms, old.ms)) return false;
     TimeRecord w = r;
     w.valid = true;
-    writeEntry(e, w);
+    writeEntry(e, w, license(unsigned(current_)));
     markDirty();
     return true;
 }

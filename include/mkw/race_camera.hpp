@@ -88,6 +88,11 @@ struct RaceCameraInput {
  int course=-1;                // RaceConfig course id (+0xb68)
  bool previewActive=false;     // KMP course preview owns the screen
  bool beforeRespawn=false,inRespawn=false,finished=false;
+ // Release 2 replays (findings/r2_race_plan.md). CameraThing +0x340 and RaceCamera Update
+ // (0x805A21D0): in a replay flag 4 (the KMP TV cameras) follows the camera switch instead of
+ // the finish (View Replay starts on the TV cameras, Watch the Replay on the chase camera).
+ // ghostReplay (isTimeAttackReplay 0x80532030): the goal camera's hold never counts (fn_1_9C880).
+ bool replay=false,replayTv=false,ghostReplay=false;
  bool lookBack=false;          // flag 0x20 (0x805A66D8)
  // While held: the eye's x/z still follow (forward state +0x84 > 0.5 or its wall-hit byte).
  bool holdFollow=false;

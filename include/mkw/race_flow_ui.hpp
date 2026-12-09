@@ -4,6 +4,7 @@
 namespace mkw {
 class Renderer;
 class RaceResultsFlow;
+class RaceReplayPause;
 struct FlowDemoCard;
 // Retail race-flow UI drawn over the race: the out-of-bounds wipe
 // (game_image/wipe.brlyt), the VS result boards (result/position_12players)
@@ -29,6 +30,18 @@ public:
  // PushButton animation groups.
  void step(const RaceResultsFlow& flow);
  void drawResults(Renderer& renderer,const RaceResultsFlow& flow);
+ // Time Trials (sections 0x1F, 0x2F, 0x34; Release 2): call setTimeTrial(true) before the race's
+ // first loadResultsStep(). The TT set replaces the GP/VS text font with the Latin text font and adds
+ // the time digits, the NEW RECORD glyphs and the message window (tools/cook_race_flow.py
+ // cook_time_attack). loadPauseStep() loads only what the replay pause pages and page 0x21 need
+ // (button plate, text font, message window), one texture per call; RACE calls it when a replay starts.
+ void setTimeTrial(bool timeTrial);
+ bool loadPauseStep();
+ bool pauseLoaded()const;
+ // The replay pause pages (0x39, 0x1F, 0x2C) over the running replay: one 60 Hz tick of their
+ // PushButton animations, and the draw (top screen, HUD layer, like drawResults).
+ void stepPause(const RaceReplayPause& pause);
+ void drawPause(Renderer& renderer,const RaceReplayPause& pause);
  // The course preview's title card (demo/course_name, demo/cup_name): its font
  // and its one icon (FlowDemoTextures, cooked by cook_demo), loaded for the Demo
  // section. Free them (unloadDemo, unload) only once the GPU is idle: a recorded

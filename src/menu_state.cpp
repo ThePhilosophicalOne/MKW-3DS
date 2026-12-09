@@ -81,7 +81,8 @@ unsigned MenuState::count()const{
  case UiPage::SaveError:case UiPage::LicenseMiiConfirm:case UiPage::LicenseErase:return 2;
  case UiPage::LicenseSettings:return 3;
  case UiPage::Records:return 1;
- case UiPage::Results:return finalRace?1:2;
+ // Time Trials: AfterMenuTimeAttack's six buttons (page 0x21), in screen order.
+ case UiPage::Results:return selection.mode==UiMode::TimeTrials?6:finalRace?1:2;
  case UiPage::MainMenu:return unsigned(UiMainMenuControls.size())+1;
  case UiPage::Character:return characterGrid().count();
  case UiPage::Vehicle:return vehicleRows()*(kartsOnly()||bikesOnly()?1:2);
@@ -181,7 +182,7 @@ UiInput UiDirectionRepeat::step(bool up,bool down,bool left,bool right,unsigned 
  return key;
 }
 
-void MenuState::advance(unsigned ticks){age+=ticks;focusAge+=ticks;sectionAge+=ticks;uiFocusAdvance(*this,ticks);}
+void MenuState::advance(unsigned ticks){age+=ticks;focusAge+=ticks;sectionAge+=ticks;ghostSlideAge+=ticks;uiFocusAdvance(*this,ticks);}
 
 // Retail seeds Util::Random from the clock.
 uint32_t MenuState::titleSeed(){static const uint32_t seed=uint32_t(std::time(nullptr))*2654435761u|1u;return seed;}
@@ -213,7 +214,9 @@ void MenuState::enter(UiPage next){
  case UiPage::Course:cursor=selection.course%4;break;
  case UiPage::BattleCup:cursor=selection.battleStage/5;break;
  case UiPage::BattleStage:cursor=selection.battleStage%5;break;
- case UiPage::Ghost:cursor=ghostTimes[selection.course%ghostTimes.size()]?0:2;break; // Race This Ghost, or Solo when none
+ // GhostSelectPage_onActivate (PAL 0x80639BD0): Race This Ghost selected, sheet 0
+ // (fn_1_129980: the current sheet Show, the other Hide); Solo when the list is empty.
+ case UiPage::Ghost:cursor=ghostCount()?0:2;ghostIndex=0;ghostSlideFrom=-1;ghostSlideAge=GhostSlideFrames;break;
  default:break;
  }
  uiFocusReset(*this);
@@ -265,6 +268,18 @@ UiAction MenuState::input(UiInput key){
   if(!unlock::anyMixedTypesUnlocked(unlocks))return UiAction::None;
   selection.mixedEngineTypes=!selection.mixedEngineTypes;
   focusAge=0;unavailable=false;
+  return UiAction::None;
+ }
+ // GhostSelectPage: Left / Right turn the sheet (SheetSelectControl, onRight 0x8063A1A4 /
+ // fn_1_129EF0 0x8063A2A4) when two or more ghosts are listed (configure(1,1)), only while
+ // both GhostInfo sheets rest (fn_1_D2B1C / fn_1_D2B54); the index wraps. Up / Down move
+ // between Race This Ghost, Watch the Replay and Solo Time Trials.
+ if(page==UiPage::Ghost&&(key.left||key.right)){
+  const unsigned n=ghostCount();
+  if(n>=2&&!ghostSliding()){
+   ghostSlideFrom=int(ghostIndex);ghostSlideRight=key.right;ghostSlideAge=0;
+   ghostIndex=key.right?(ghostIndex+1)%n:(ghostIndex+n-1)%n;
+  }
   return UiAction::None;
  }
  if(key.up||key.down||key.left||key.right){
@@ -368,8 +383,9 @@ UiAction MenuState::input(UiInput key){
   if(supportsRace())return UiAction::StartRace;
   unavailable=true;break;
  case UiPage::Ghost:
-  // Racing or watching a ghost needs one for the course.
-  if(cursor==2||ghostTimes[selection.course%ghostTimes.size()]){selection.ghostChoice=cursor;enter(UiPage::Confirm);}
+  // Racing or watching a ghost needs one for the course. The sheet shown is the ghost
+  // (fn_1_D21D4 0x805E2588 with GhostSelectPage +0x191C).
+  if(cursor==2||ghostCount()){selection.ghostChoice=cursor;selection.ghostIndex=ghostIndex;enter(UiPage::Confirm);}
   else unavailable=true;
   break;
  case UiPage::BattleCup:
@@ -398,6 +414,21 @@ UiAction MenuState::input(UiInput key){
   if(cursor==0){enter(UiPage::Race);return UiAction::ResumeRace;}
   enter(UiPage::MainMenu);break;
  case UiPage::Results:
+  // Time Trials, page 0x21 in screen order (RaceMenuPage_onButtonFront 0x8085A0F4):
+  // Retry (case 3), Change Course (5: section 0x4A, cup select), Change Character (6:
+  // section 0x49), View Replay (4: section 0x2F), Check Rankings (8: online, the port's
+  // notice), Quit Game (1: the TT section has no page 0x2C, so section 0x41).
+  if(selection.mode==UiMode::TimeTrials){
+   switch(cursor){
+   case 0:return UiAction::RetryRace;
+   case 1:enter(UiPage::Cup);break;
+   case 2:enter(UiPage::Character);break;
+   case 3:return UiAction::ViewReplay;
+   case 4:unavailable=true;break;
+   default:enter(UiPage::MainMenu);break;
+   }
+   break;
+  }
   // RaceMenu::OnButtonClick (USA 0x80838664): Next goes to the VS course
   // choice (section 0x4B); Quit (and, without the award scene, the final
   // race's Next) returns to the menus (section 0x41).

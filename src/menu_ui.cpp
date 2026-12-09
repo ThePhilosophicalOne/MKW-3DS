@@ -496,7 +496,8 @@ public:
  // textAlign per line, textPosition for the block, shrunk to fit the pane.
  // Markers in a message: U+0001 the Mii or player name (param), U+0002/U+0003
  // integer parameter 0/1 (ints), U+0004 / U+0005 nested message argument 0 (nested) / 1 (nested2),
- // U+E000+n the BMG text colour n (textColour).
+ // U+E000+n the BMG text colour n (textColour), U+E100 + 16 * n + d integer argument n (0-3) with
+ // at least d digits (Release 2: Menu.bmg 0x17A4's {0:2}:{1:2}.{2:3}; ints then holds n + 1 values).
  static const UiGlyph* glyph(unsigned code){for(const auto& g:UiGlyphs)if(g.code==code)return &g;return nullptr;}
  // The BMG colour escape (group 0, type 1): fn_1_BF430 (PAL 0x805CF7E4) sets TEV C2, the
  // text's white colour, to this; 0 keeps the pane's colour; fn_1_BF1E4 (0x805CF598) skips
@@ -526,6 +527,10 @@ public:
     if(cp>=0xF0){cp=(cp&7)<<18;for(int k=0;k<3&&*c;++k)cp|=unsigned(*c++&0x3F)<<(12-6*k);}
     else if(cp>=0xE0){cp=(cp&15)<<12;for(int k=0;k<2&&*c;++k)cp|=unsigned(*c++&0x3F)<<(6-6*k);}
     else if(cp>=0xC0){cp=(cp&31)<<6;if(*c)cp|=unsigned(*c++&0x3F);}
+    if(cp-0xE100u<0x40u){
+     if(allowParam){char digits[16];std::snprintf(digits,sizeof digits,"%0*d",int(cp&15),ints?ints[(cp>>4)&3]:0);self(digits,false,self);}
+     continue;
+    }
     codes[n++]=cp;
    }
   };
@@ -870,8 +875,55 @@ static void composeMenuImpl(const MenuState& s,const UiRaceView& race,std::vecto
   }
   c.chrome(pick?"Cups":"Stages");break;
  }
+ // GhostSelectPage (0x71, onInit PAL 0x80639908): two GhostInfo sheets (fill fn_1_D25B8
+ // 0x805E296C) that slide on a sheet change (Slide: SlideOutTo* / SlideInFrom*, null_all
+ // RLPA x 0 -> +-800 over 10 frames), the SheetSelectControl arrows (count >= 2), the page
+ // number 0x7D9 "{n}/{N}", Run / Watch / Alone and the obi title 0xD4F "Ghosts".
  case UiPage::Ghost:{
-  c.panel("ghost_info",control("GhostInfo","TimeAttackGhostList"));
+  const Pose info=control("GhostInfo","TimeAttackGhostList");
+  const unsigned count=s.ghostCount();
+  auto slideX=[&](const char* name,float age){
+   const auto* clip=uiFindAnimationClip("GhostInfo","Slide",name);if(!clip)return 0.f;
+   float f=std::min(age*clip->rate,clip->duration);if(clip->reverse)f=clip->duration-f;
+   return uiAnimationValue(*clip,"null_all","RLPA",0,f,0.f);
+  };
+  auto sheet=[&](unsigned index,float dx){
+   Pose p=info;p.x+=dx*p.sx;
+   c.panel("ghost_info",p);
+   if(!s.ghosts||index>=count)return;   // an empty sheet (fn_1_D28CC): the frame only
+   const auto& g=s.ghosts->entries[index];
+   c.runText(uiSaveText(0x2454+std::min<unsigned>(g.course,0x1Fu)),"ghost_info","course_name",p);
+   const bool cap=g.min>=100;
+   const int ints[4]={cap?99:int(g.min),cap?59:int(g.sec),cap?999:int(g.ms),0};
+   c.runText(uiSaveText(0x17a4),"ghost_info","time",p,"",ints);
+   c.runText(uiSaveText(0x251d),"ghost_info","player",p,g.name);
+   // nintendo for the staff types 0x25 / 0x26, else the country's flag when the picture exists.
+   if(g.nintendo)c.inPane("ghost_nintendo","ghost_info","nintendo",p);
+   else if(g.country!=0xFF){char key[16];std::snprintf(key,sizeof key,"flag_%03u",unsigned(g.country));
+    if(uiFindSpriteKey(key)<std::size(UiSprites))c.inPane(key,"ghost_info","nationality",p);}
+   const int chara=uiCharacterIndex(g.character);
+   if(chara>=0){char key[16];std::snprintf(key,sizeof key,"driver_%d",chara);c.inPane(key,"ghost_info","chara",p);}
+   if(g.vehicle<36){const unsigned v=g.vehicle,weight=(v<18?v:v-18)%3;
+    char key[16];std::snprintf(key,sizeof key,"vehicle_%c%u","sml"[weight],uiVehicleChoice(v));c.inPane(key,"ghost_info","machine",p);}
+   if(g.wheel)c.inPane("ghost_handle","ghost_info","handle",p);
+  };
+  if(s.ghostSliding()&&s.ghostSlideFrom>=0){
+   const float age=float(s.ghostSlideAge);
+   sheet(unsigned(s.ghostSlideFrom),slideX(s.ghostSlideRight?"SlideOutToLeft":"SlideOutToRight",age));
+   sheet(s.ghostIndex,slideX(s.ghostSlideRight?"SlideInFromRight":"SlideInFromLeft",age));
+  }else sheet(s.ghostIndex,0);
+  // Residency: both neighbours' pictures can appear on the next sheet change.
+  if(preload&&count>=2){sheet((s.ghostIndex+1)%count,0);sheet((s.ghostIndex+count-1)%count,0);}
+  if(count>=2){
+   c.panel("ghost_arrow_left_free",control("TimeAttackGhostListArrowLeft","ButtonArrowLeft"));
+   c.panel("ghost_arrow_right_free",control("TimeAttackGhostListArrowRight","ButtonArrowRight"));
+  }
+  if(count){
+   const Pose num=control("TimeAttackGhostListPageNum","TimeAttackGhostListPageNum");c.panel("ghost_page",num);
+   const int ints[2]={int(s.ghostIndex+1),int(count)};
+   c.runText(uiSaveText(0x7d9),"ghost_page","close_sha",num,"",ints);
+   c.runText(uiSaveText(0x7d9),"ghost_page","close_number",num,"",ints);
+  }
   const char* names[]={"Race This Ghost","Watch the Replay","Solo Time Trials"};
   const char* variants[]={"Run","Watch","Alone"};
   for(unsigned i=0;i<3;++i)c.button("ghost",i,control("TimeAttackGhostList",variants[i]),names[i]);

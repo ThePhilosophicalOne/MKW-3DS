@@ -1,10 +1,10 @@
 ThePhilosophicalOne fork (in progress)
 REBUILD NEEDED: new game files
-Grand Prix complete: rank, award
-  ceremony, podium, fireworks
-Save file with licences and Miis;
-  v0.7.0 best times carried over
-Unlocks as on the Wii: racers,
-  karts, bikes, cups, Mirror
-Credits and both endings
-CPUs race only unlocked racers
+Time Trials complete: staff and
+  expert ghosts on all 32 courses
+Ghost list: race your own ghosts,
+  saved per licence
+Splits page, top-5 board and
+  best lap per course
+Ghost time gap shown each lap
+End menu with View Replay

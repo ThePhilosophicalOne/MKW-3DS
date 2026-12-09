@@ -48,6 +48,14 @@ struct GhostInfo {
     uint8_t type=1;
     bool automaticDrift=false;
     uint8_t year=0,month=1,day=1; // year counted from 2000
+    // The driver's Mii (RKG 0x3C, RFL store data): only the name (+0x02,
+    // UTF-16BE) and the 8-byte Mii ID (+0x18) are known on the 3DS; the rest
+    // stays zero and the CRC-16 at 0x86 covers it. Empty name = no Mii.
+    std::array<char16_t,10> miiName{};
+    std::array<uint8_t,8> miiId{};
+    // RKG 0x34: country, state, u16 location (SaveManager_getLocation, PAL
+    // 0x8054A9B8); 0xFFFFFFFF = location not shared.
+    uint32_t location=0xffffffffu;
 };
 
 // Builds a complete uncompressed RKG. False when the inputs do not fit.
@@ -57,12 +65,21 @@ struct GhostHeader {
     RkgTime finish;
     uint8_t course=0,character=0,vehicle=0;
     bool automaticDrift=false,compressed=false;
+    // GhostFile::readHeader (PAL 0x8051C530) fields the ghost list shows.
+    // controller: 0 Wii Wheel, 1 Nunchuk, 2 Classic, 3 GameCube (0xF none).
+    uint8_t type=0,controller=0xf,year=0,month=0,day=0,lapCount=0;
+    std::array<RkgTime,5> laps{};
+    uint32_t location=0xffffffffu;    // 0x34: country << 24 | state << 16 | location
+    std::array<char16_t,10> miiName{}; // cut at the first NUL
+    std::array<uint8_t,8> miiId{};
 };
 // The header fields, after the checks Kinoko's RawGhostFile would otherwise
-// fail on: magic, date ranges, input length and the closing CRC-32.
+// fail on: magic, retail ranges (vehicle < 36, character < 48, date), input
+// length and the closing CRC-32.
 bool readRkgHeader(const uint8_t* data,std::size_t size,GhostHeader& out);
-// The same fields and range checks from the first 0x10 bytes alone (no length
-// or CRC-32 check): enough to rank a ghost before reading the whole file.
+// The same fields and range checks without the length or CRC-32 check, from
+// the first 0x10 bytes (time, course, driver, date, type, drift) or, given at
+// least RkgHeaderSize bytes, the whole header (laps, location, Mii name and ID).
 bool peekRkgHeader(const uint8_t* data,std::size_t size,GhostHeader& out);
 // The input section, Yaz1-decompressed when the file is compressed.
 bool rkgInputSection(const uint8_t* data,std::size_t size,std::vector<uint8_t>& section);

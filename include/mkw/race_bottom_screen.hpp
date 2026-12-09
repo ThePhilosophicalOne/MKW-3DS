@@ -38,9 +38,13 @@ struct BottomView {
     float headingX=0,headingZ=-1; // the local kart's smoothed forward direction (world XZ)
     bool timerVisible=false;      // CtrlRaceTime: shown once the countdown runs (also the map's HasStarted)
     uint32_t milliseconds=0;      // official race time (the player's own once finished)
+    // CtrlRaceTime_calcSelf (PAL 0x807F7EC0): main.cpp replaces milliseconds with the lap time
+    // it holds after each lap and sets the eAFColor material C1 ('normal' white, or the
+    // 'best' lap colour of game_image_number_best_lap.brlan, HudLapBestColor1).
+    uint32_t timerColor1=0xffffffffu;
     bool standingsVisible=false;  // Mario Kart 7: from the start of the race
     bool timeTrial=false;         // Time Trial: the other icons are drawn larger
-    bool replay=false;            // a watched ghost replay: no map and no time (GhostReplayRacePage)
+    bool replay=false;            // View Replay / Watch the Replay: no map and no time (page 0x37, mask 4)
     uint32_t tick=0;              // simulation step (animations advance at 60 Hz)
     float exitSlide=-1;           // the RaceHUD page's exit slide (RaceResultsFlow::hudSlide; -1 before)
     float fade=0;                 // black over the screen while leaving the race (1 opaque)

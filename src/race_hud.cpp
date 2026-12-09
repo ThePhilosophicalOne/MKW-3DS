@@ -641,7 +641,12 @@ bool RaceHud::load(){
     if(impl_->models[3])bakeMaskUv(*impl_->models[3],FakeBoxMaterials);
     for(unsigned i=1;i<=12;++i)valid&=impl_->ranks[i].load(HudRanks[i].path);
     for(unsigned i=0;i<10;++i)valid&=impl_->digits[i].load(HudDigits[i].path);
-    for(unsigned i=0;i<HudExtraCount;++i)valid&=impl_->extras[i].load(HudExtras[i].path);
+    // The Time Trial art (YOU WIN! / YOU LOSE, the ghost time difference glyphs and the ghost
+    // message, ~460 KB of RGBA8) only in Time Trials; the other modes never draw it.
+    for(unsigned i=0;i<HudExtraCount;++i){
+        if(!timeTrialArt&&i>=unsigned(HudYouWin)&&i<=unsigned(HudGhostMessage))continue;
+        valid&=impl_->extras[i].load(HudExtras[i].path);
+    }
     for(unsigned i=0;i<BalloonNames.size();++i)valid&=impl_->names[i].load(BalloonNames[i].path);
     valid&=impl_->balloonLine.load(BalloonLinePath);
     for(unsigned i=0;i<ChaseTextures.size();++i)valid&=impl_->chaseTextures[i].load(ChaseTextures[i]);
@@ -1121,7 +1126,7 @@ void RaceHud::drawOverlay(Renderer& renderer,const RaceItems& items,unsigned sta
             auto& s=seen[i];
             s.ok=renderer.projectTop(anchor(i),s.x,s.y,s.z)&&s.z<=0&&s.z>=-7500.f&&s.x>=0&&s.x<=400;
         }
-        if(grandPrix){
+        if(grandPrix||timeTrial.noNameBalloons){
             for(auto& b:bs)b={};
         }else if(stage<2){
             for(auto& b:bs)b.racer=-1;
@@ -1204,8 +1209,11 @@ void RaceHud::drawOverlay(Renderer& renderer,const RaceItems& items,unsigned sta
         const float s=slide*slide;
         return 400.f*1.0005f*(s>=.1f?s-.1f:-s)*controlScale*240.f/456.f;
     };
+    // The replay page 0x37 (GhostReplayRacePage_getControls 0x80633C84: mask 4) has no item
+    // window, lap counter or position; the Time Trial race page (0x116E) no position.
+    const bool panes=!timeTrial.replay;
     const auto& w=impl_->window;
-    if(w.state!=1){
+    if(panes&&w.state!=1){
         constexpr float Unit=2.1f*240.f/456.f; // CtrlRaceItemWindow_1_0 scale, layout unit -> px
         // CtrlRaceBase slide (0x807e2960): t^2 dips 40 units, then flies 360
         // units toward the nearer edge (up) over 20 frames.
@@ -1265,6 +1273,7 @@ void RaceHud::drawOverlay(Renderer& renderer,const RaceItems& items,unsigned sta
     // CtrlRaceLap_1_0 (y 133, scale 0.8) leaves upward.
     const float lapLift=exitLift(.8f);
     auto lifted=[&](HudRect r,float dy){r.y+=dy;return r;};
+    if(panes){
     gold(impl_->extras[HudLap],HudExtras[HudLap],lifted(HudLapLabel,-lapLift));gold(impl_->extras[HudSlash],HudExtras[HudSlash],lifted(HudLapSlash,-lapLift));
     lap=std::clamp(lap,1u,3u);
     gold(impl_->digits[lap],HudDigits[lap],lifted(HudLapCurrent,-lapLift));
@@ -1272,7 +1281,8 @@ void RaceHud::drawOverlay(Renderer& renderer,const RaceItems& items,unsigned sta
     // Speedometer (not in the original): the player's speed in the game's own
     // units, which Wii speedometer mods label km/h. Bottom right, the one free
     // corner, in the lap counter's gold digits; leaves downward with the HUD.
-    if(speedometer)if(const auto* kart=Kinoko::Kart::KartObjectManager::Instance()->object(0)){
+    }
+    if(panes&&speedometer)if(const auto* kart=Kinoko::Kart::KartObjectManager::Instance()->object(0)){
         const unsigned speed=std::min(999u,unsigned(std::lround(std::abs(kart->move()->speed()))));
         char text[4];const int n=std::snprintf(text,sizeof text,"%u",speed);
         constexpr float Size=22,Advance=15,Right=392,Top=194;
@@ -1280,6 +1290,7 @@ void RaceHud::drawOverlay(Renderer& renderer,const RaceItems& items,unsigned sta
         for(int i=0;i<n;++i){const unsigned d=unsigned(text[i]-'0');gold(impl_->digits[d],HudDigits[d],{Right-Size-float(n-1-i)*Advance,Top+lift,Size,Size});}
         renderer.drawScreenText("KM/H",Right-26,Top+Size+3+lift,1.f,0xffffffffu);
     }
+    if(panes&&!timeTrial.race){
     rank=std::clamp(rank,1u,12u);
     auto& rs=impl_->rankSpin;
     if(!rs.shown){rs.shown=rank;rs.lastTick=tick;}
@@ -1324,6 +1335,7 @@ void RaceHud::drawOverlay(Renderer& renderer,const RaceItems& items,unsigned sta
         // defolt_color sets only black RGB on position_l_00: its alpha stays 0.
         renderer.drawScreenFontSprite(impl_->ranks[shown],cx-w*.5f,cy-h*.5f,w,h,art.u,art.v,echoAlpha,0xffffffffu,0xffffffffu,0xffffff00u,0xffffffffu);
     }
+    }
     renderer.setScreenDepth(hudDepth);
     auto count=[&](HudExtra which,unsigned frame){
         const auto& art=HudExtras[which];
@@ -1340,7 +1352,37 @@ void RaceHud::drawOverlay(Renderer& renderer,const RaceItems& items,unsigned sta
     if(cue.digit)count(HudExtra(unsigned(HudCount3)+3-unsigned(cue.digit)),cue.frame);
     else if(cue.go)count(HudGo,cue.frame);
     // RaceHUD::BeforeControlUpdate 0x8083525C: FINISH (Race.bmg 0x4B5) plays
-    // CtrlRaceCount::FadeIn once; go_fade_in ends transparent at frame 70.
-    if(finished&&finishFrame>=0&&unsigned(finishFrame)<HudCountFrames.size())count(HudFinish,unsigned(finishFrame));
+    // CtrlRaceCount::FadeIn once; go_fade_in ends transparent at frame 70. Against another
+    // player's ghost RacePage_beforeCalc (0x80856CEC) sets YOU WIN! (0x4B6) or YOU LOSE (0x4B7);
+    // a watched ghost's replay (sections 0x32-0x34) shows none.
+    const HudExtra finishText=timeTrial.finishMessage==0x4B6?HudYouWin:timeTrial.finishMessage==0x4B7?HudYouLose:HudFinish;
+    if(timeTrial.finishMessage&&finished&&finishFrame>=0&&unsigned(finishFrame)<HudCountFrames.size())count(finishText,unsigned(finishFrame));
+    // CtrlRaceGhostDiffTime (TextTime "TimeDiffGhost", centred text): the sign and MM'SS"mmm in
+    // kart_kanji_font picture characters, good_score / bad_score alpha and material per frame.
+    if(timeTrial.diffLook&&timeTrial.diffFrame<HudDiffFrames[0].size()){
+        const auto& f=HudDiffFrames[timeTrial.diffLook==1?0:1][timeTrial.diffFrame];
+        if(f.alpha>0){
+            auto glyph=[](char16_t c){
+                return c==0x246A?HudDiffMinute:c==0x246B?HudDiffSecond:c==0x246D?HudDiffMinus:c==0x246E?HudDiffPlus:
+                       HudExtra(unsigned(HudDiff0)+std::min(9u,unsigned(c>=0x2460?c-0x2460:0)));
+            };
+            float width=0;
+            for(char16_t c:timeTrial.diffText)width+=float(HudExtras[glyph(c)].w)*HudDiffText.scaleX;
+            float x=HudDiffText.x-width*.5f;
+            const float h=HudDiffText.height,y=HudDiffText.y-h*.5f;
+            for(char16_t c:timeTrial.diffText){
+                const HudExtra g=glyph(c);const auto& art=HudExtras[g];
+                const float gw=float(art.w)*HudDiffText.scaleX;
+                renderer.drawScreenFontSprite(impl_->extras[g],x,y,gw,h,art.u,art.v,f.alpha,0xffffffffu,0xffffffffu,f.color0,f.color1);
+                x+=gw;
+            }
+        }
+    }
+    // The race page's GhostMessage (live_message TextBox_00, text from its top-left corner).
+    if(timeTrial.ghostMessage){
+        const auto& art=HudExtras[HudGhostMessage];
+        renderer.drawScreenFontSprite(impl_->extras[HudGhostMessage],HudGhostMessageText.x,HudGhostMessageText.y,float(art.w)*HudGhostMessageText.scaleX,
+                                      HudGhostMessageText.height,art.u,art.v,1.f,0xffffffffu,0xffffffffu,HudGhostMessageColor0,HudGhostMessageColor1);
+    }
 }
 }

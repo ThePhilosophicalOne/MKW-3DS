@@ -21,6 +21,7 @@
 #include <mkw/vehicle_animation.hpp>
 #include <mkw/race_grid.hpp>
 #include <mkw/time_trial_ghost.hpp>
+#include <mkw/race_replay.hpp>
 #include <game/item/ItemDirector.hh>
 #include <ctime>
 #include <mkw/balloon_battle.hpp>
@@ -162,27 +163,31 @@ static mkw::BalloonBattle balloonBattle;
 static unsigned engineClass = 2;
 // Mirror (Grand Prix): the 150cc race shown flipped left to right.
 static bool mirrorMode = false;
-// Time Trials: one racer, no item boxes, a Triple Mushroom at the start, and
-// the best finish per course kept on the SD card (milliseconds, 0 = none).
+// Time Trials: one racer, no item boxes, a Triple Mushroom at the start; the
+// licence's records and ghosts are DATA's (include/mkw/time_trial_ghost.hpp).
+// newRecord: this run's prospective rank is 0 (TimeTrialSession::finish).
 static bool timeTrial = false, newRecord = false;
 // Time Trials ghost page: Race This Ghost (player 1 is the ghost) or Watch
 // the Replay (the ghost drives player 0 and nobody else races).
 static bool raceGhost = false, watchReplay = false;
-static std::array<uint32_t, 32> bestTimes{};
-// The active licence's Time Trial rank-1 time per catalog course (rksys.dat,
-// include/mkw/save_store.hpp). best-times.bin of v0.7.0 is read only once, by
-// the migration into licence 1, and never written or deleted.
+// Release 2 (findings/r2_race_plan.md). racedGhost: the ghost chosen on the ghost
+// page, kept across Restart, Retry and View Replay as retail's RaceConfig ghost
+// buffer is (racedGhostPinned: the next applySelection keeps it). replayKind:
+// View Replay (section 0x2F) or Watch the Replay (0x34); viewReplayQueued asks the
+// next race start for a View Replay of the run just driven.
+static mkw::GhostRef racedGhost;
+static bool racedGhostPinned = false, viewReplayQueued = false;
+static mkw::ReplayKind replayKind = mkw::ReplayKind::None;
+// The menus' ghost counts (MenuState::ghostCounts) must be read again.
+static bool ghostTimesStale = true;
+// best-times.bin of v0.7.0 is read only once, by the migration into licence 1,
+// and never written or deleted.
 static_assert([] {
     for (unsigned i = 0; i < 32; ++i)
         if (unsigned(mkw::Courses[i].id) != mkw::LegacyBestTimesCourses[i])
             return false;
     return true;
 }(), "best-times.bin is in the course catalog order");
-static void loadBestTimes()
-{
-    for (unsigned i = 0; i < bestTimes.size(); ++i)
-        bestTimes[i] = mkw::saveStore().timeRecord(unsigned(Courses[i].id)).ms;
-}
 static void utf8Name(const mkw::MiiName &name, char *out, size_t size)
 {
     size_t n = 0;
@@ -256,7 +261,9 @@ static void selectLicense(mkw::MenuState &menu, unsigned slot)
     if (!mkw::saveStore().select(slot))
         return;
     mkw::TimeTrialGhost::setLicense(slot);
-    loadBestTimes();
+    // The ghost list and counts belong to the licence (its personal-best ghost flags).
+    mkw::invalidateGhosts();
+    ghostTimesStale = true;
     menu.selection.automatic = mkw::saveStore().automaticDrift();
     // Release 1: the licence's unlock flags lock the menus (menu_state.cpp, race_grid.cpp).
     menu.unlocks = mkw::unlock::flagsOf(mkw::saveStore());
@@ -340,9 +347,21 @@ static void fillRecords(mkw::MenuState &menu)
 static mkw::TimeTrialGhost ttGhost;
 static mkw::GhostRecorder ghostRun;
 static unsigned ghostFrame = 0;
-static bool ghostRecording = false, ghostSaved = false, ghostFinishLogged = false;
-// The menus' fastest-ghost list (MenuState::ghostTimes) must be read again.
-static bool ghostTimesStale = true;
+static bool ghostRecording = false, ghostFinishLogged = false;
+// The run's inputs again, as the race's GhostWriter keeps them for View Replay
+// (RaceMenuPage_onButtonFront case 4 -> section 0x2F), and the replay's end,
+// camera switch and finish text (race_replay.hpp).
+static mkw::ReplayInputs replayRun;
+static mkw::ReplayLoop replayLoop;
+static mkw::ReplayCamera replayCamera;
+static int replayFinishFrame = -1;
+// The Time Trial race page: CtrlRaceTime's lap display (all modes), CtrlRaceGhostDiffTime
+// and the GhostMessage (race_replay.hpp); ttMaxLap is RaceManagerPlayer +0x26 (the
+// highest lap reached; Kinoko keeps only the current lap).
+static mkw::LapTimeHold lapHold;
+static mkw::GhostDiffTime ghostDiff;
+static bool ghostMessage = false;
+static unsigned ttMaxLap = 1;
 // QA: the recorded kart's position per input frame (pb-XX.trace beside the
 // ghost), compared with the ghost replaying it to find where they part.
 struct GhostTraceRow
@@ -376,10 +395,51 @@ static bool ghostDrawable(unsigned character, unsigned vehicle)
             return true;
     return false;
 }
+// GhostSelectPage 0x71 (GhostManagerPage_onActivate): DATA's list for the chosen course,
+// as PAGES' sheets (GhostInfo fill fn_1_D25B8, PAL 0x805E296C). The page's first sheet
+// and cursor follow the list just built (MenuState::enter ran before it existed).
+static mkw::UiGhostList uiGhosts;
+static void refreshGhostList(mkw::MenuState &menu)
+{
+    const unsigned course = unsigned(Courses[menu.selection.course % CourseCount].id);
+    auto &list = mkw::ghostList();
+    list.build(mkw::saveStore(), course, ghostDrawable);
+    uiGhosts = {};
+    uiGhosts.course = course;
+    uiGhosts.count = std::min<unsigned>(list.count(), unsigned(uiGhosts.entries.size()));
+    for (unsigned i = 0; i < uiGhosts.count; ++i)
+    {
+        const auto &e = *list.entry(i);
+        auto &u = uiGhosts.entries[i];
+        u.course = e.course;
+        u.min = e.finish.min;
+        u.sec = e.finish.sec;
+        u.ms = e.finish.ms;
+        u.character = e.character;
+        u.vehicle = e.vehicle;
+        u.wheel = e.controller == 0;
+        u.nintendo = e.nintendo;
+        u.country = e.country;
+        u.isNew = e.isNew;
+        utf8Name(e.name, u.name, sizeof u.name);
+    }
+    menu.ghosts = &uiGhosts;
+    menu.ghostIndex = 0;
+    menu.cursor = menu.ghostCount() ? 0 : 2;
+}
+// The ghost of the sheet chosen on the ghost page (selection.ghostIndex); invalid for
+// Solo Time Trials.
+static mkw::GhostRef menuGhost(const mkw::MenuState &menu)
+{
+    if (menu.selection.mode != mkw::UiMode::TimeTrials || menu.selection.ghostChoice == 2)
+        return {};
+    const auto *e = mkw::ghostList().entry(menu.selection.ghostIndex);
+    return e ? e->ref : mkw::GhostRef{};
+}
 // Watch the Replay: player 0 takes the ghost's driver, vehicle and drift.
 static bool useReplayDriver()
 {
-    if (!ttGhost.load(unsigned(Courses[courseChoice].id), ghostDrawable))
+    if (!ttGhost.load(racedGhost, ghostDrawable))
         return false;
     for (unsigned i = 0; i < mkw::GarageChoices.size(); ++i)
         if (mkw::GarageChoices[i].character == ttGhost.header().character && mkw::GarageChoices[i].vehicle == ttGhost.header().vehicle)
@@ -391,7 +451,6 @@ static bool useReplayDriver()
         }
     return false;
 }
-static void formatTime(char *out, size_t size, uint32_t ms) { snprintf(out, size, "%u:%02u.%03u", unsigned(ms / 60000), unsigned(ms / 1000 % 60), unsigned(ms % 1000)); }
 static bool courseAvailable(unsigned i) { return Courses[i].supported && exists("Race/Common.szs") && exists(Courses[i].archive) && exists(Courses[i].models) && (!*Courses[i].sky || exists(Courses[i].sky)); }
 static void showControls(bool ready)
 {
@@ -453,8 +512,11 @@ static void configure(K::System::RaceConfig *config, void *context)
         using GameMode = K::System::RaceConfig::Scenario::GameMode;
         s.gameMode = timeTrial ? GameMode::Time_Trial : balloonBattleMode ? GameMode::Battle : GameMode::Versus;
         s.players[0].driftIsAuto = automaticDrift;
-        // Initialising the ghost pad fills in its character, vehicle and drift.
-        if (timeTrial && (raceGhost || watchReplay) && ttGhost.load(unsigned(s.course), ghostDrawable))
+        // Initialising the ghost pad fills in its character, vehicle and drift. The ghost is
+        // the one chosen on the ghost page (racedGhost). In View Replay player 0 stays a
+        // Local racer whose pad plays the run back (Scenario::postInitControllers 0x8052ED28)
+        // and the ghost raced comes back as player 1.
+        if (timeTrial && (raceGhost || watchReplay) && ttGhost.load(racedGhost, ghostDrawable))
         {
             config->setGhost(ttGhost.rkg());
             const unsigned slot = watchReplay ? 0 : 1;
@@ -692,14 +754,14 @@ static bool sdContentReady()
     printf("\n  Mario Kart Wii 3DS\n\n");
     if (!found[0])
     {
-        printf("  This is a code update, not the whole game.\n  It needs a game built with v0.8.0 or newer.\n\n");
+        printf("  This is a code update, not the whole game.\n  It needs a game built with v0.9.0 or newer.\n\n");
         printf("  You build the game yourself, on your\n  computer, from your own Mario Kart Wii\n  disc. It can't be downloaded.\n\n");
         printf("  Builder and instructions:\n  %s\n\n", ProjectUrl);
-        printf("  Built with v0.8.0 or newer? Copy\n  build/release/sd-card/3ds to the root\n  of your SD card, or install your full CIA.\n");
+        printf("  Built with v0.9.0 or newer? Copy\n  build/release/sd-card/3ds to the root\n  of your SD card, or install your full CIA.\n");
     }
     else
     {
-        printf("  Your game files are from an older (or a\n  different) builder than this update needs.\n  Quick updates need v0.8.0 or newer.\n\n");
+        printf("  Your game files are from an older (or a\n  different) builder than this update needs.\n  Quick updates need v0.9.0 or newer.\n\n");
         printf("  Download the latest builder and build the\n  game again, then copy build/release/\n  sd-card/3ds to your SD card.\n\n");
         printf("  Help: %s\n", ProjectUrl);
     }
@@ -932,6 +994,18 @@ int main()
         break;
     case mkw::SaveBoot::Ready:
         break;
+    }
+    // Release 2 (DATA): personal-best ghosts of v0.7.0 / Release 1 get their RKPD +0x04 bit,
+    // and port-made ghosts carry the console's country and region (CFG block 0xB0000:
+    // byte 3 country, byte 2 state; retail SaveManager_getLocation 0x8054A9B8).
+    if (mkw::claimLegacyPbGhosts(mkw::saveStore()))
+        LOGF("time trial: legacy personal-best ghosts claimed");
+    if (R_SUCCEEDED(cfguInit()))
+    {
+        u8 location[4]{};
+        if (R_SUCCEEDED(CFGU_GetConfigInfoBlk2(sizeof location, 0xB0000, location)))
+            mkw::setGhostLocation(location[3], location[2]);
+        cfguExit();
     }
     refreshLicenseCards(menu);
     mkw::MenuRenderer menuRenderer;
@@ -1446,18 +1520,20 @@ int main()
                 if (autopilot->finished())
                     return leave(mkw::UiAction::Exit);
             }
-            // Time Trials: each course's fastest ghost decides the ghost page's
-            // options. Read once per menu session (from the mode choice on) and
-            // again after a ghost save, not on every cup or course visit.
+            // Time Trials: each course's ghost list size decides TimeAttackBackPage's choice
+            // (the list or the 0xC1D popup). Read once per menu session (from the mode choice
+            // on) and again after a licence change or a ghost save (DATA invalidateGhosts).
             if (menu.page == mkw::UiPage::Mode)
+            {
                 ghostTimesStale = true;
+                mkw::invalidateGhosts();
+            }
             if (ghostTimesStale && menu.selection.mode == mkw::UiMode::TimeTrials && (menu.page == mkw::UiPage::Cup || menu.page == mkw::UiPage::Course))
             {
                 ghostTimesStale = false;
-                std::array<uint32_t, 64> times{};
-                mkw::TimeTrialGhost::fastest(times, ghostDrawable);
-                for (unsigned i = 0; i < menu.ghostTimes.size() && i < CourseCount; ++i)
-                    menu.ghostTimes[i] = times[unsigned(Courses[i].id) % times.size()];
+                const auto counts = mkw::ghostCounts(mkw::saveStore(), ghostDrawable);
+                for (unsigned i = 0; i < menu.ghostCounts.size() && i < CourseCount; ++i)
+                    menu.ghostCounts[i] = counts[unsigned(Courses[i].id) % counts.size()];
             }
             // fn_1_DB3EC: per licence card, a pending reward opens the unlock pages first.
             if (menu.page == mkw::UiPage::License)
@@ -1468,6 +1544,9 @@ int main()
             // transition drops plays no sound (MenuSound::input contract).
             const bool inputOpen = !transition.active();
             auto action = transition.input(menu, input);
+            // GhostSelectPage 0x71 opens: DATA's list for the chosen course (GhostList_init).
+            if (menu.page == mkw::UiPage::Ghost && beforeInput.page != mkw::UiPage::Ghost)
+                refreshGhostList(menu);
             if (inputOpen)
                 menuSound.input(beforeInput, menu, input, action);
             // fn_1_DB3EC: pressing an occupied card selects its licence.
@@ -1997,7 +2076,7 @@ int main()
         return ok ? 0 : 4;
     }
     auto applySelection = [&]()
-    {timeTrial=menu.selection.mode==mkw::UiMode::TimeTrials;raceGhost=timeTrial&&menu.selection.ghostChoice==0;watchReplay=timeTrial&&menu.selection.ghostChoice==1;balloonBattleMode=menu.selection.mode==mkw::UiMode::Battle&&!menu.selection.coinRunners;newRecord=false;if(timeTrial)loadBestTimes();courseChoice=balloonBattleMode?CourseCount-10+menu.selection.battleStage:menu.selection.course;driverChoice=menu.selection.driver;vehicleChoice=menu.selection.vehicle;automaticDrift=menu.selection.automatic;if(watchReplay)watchReplay=useReplayDriver();
+    {timeTrial=menu.selection.mode==mkw::UiMode::TimeTrials;raceGhost=timeTrial&&menu.selection.ghostChoice==0;watchReplay=timeTrial&&menu.selection.ghostChoice==1;balloonBattleMode=menu.selection.mode==mkw::UiMode::Battle&&!menu.selection.coinRunners;newRecord=false;if(!racedGhostPinned)racedGhost=menuGhost(menu);racedGhostPinned=false;courseChoice=balloonBattleMode?CourseCount-10+menu.selection.battleStage:menu.selection.course;driverChoice=menu.selection.driver;vehicleChoice=menu.selection.vehicle;automaticDrift=menu.selection.automatic;if(watchReplay)watchReplay=useReplayDriver();replayKind=timeTrial&&viewReplayQueued?mkw::ReplayKind::Run:watchReplay?mkw::ReplayKind::Ghost:mkw::ReplayKind::None;viewReplayQueued=false;
         engineClass=menu.selection.mode==mkw::UiMode::GrandPrix&&menu.selection.engineClass==mkw::UiEngineClass::CC50?0:menu.selection.mode==mkw::UiMode::GrandPrix&&menu.selection.engineClass==mkw::UiEngineClass::CC100?1:2;mirrorMode=menu.selection.mode==mkw::UiMode::GrandPrix&&menu.selection.engineClass==mkw::UiEngineClass::Mirror; };
     if (fullRace)
     {
@@ -2165,6 +2244,63 @@ int main()
     auto vsSetStorage = std::make_unique<VsSet>();
     auto &vsSet = *vsSetStorage;
     bool nextRaceQueued = false;
+    // Release 2: in-race restarts of the Time Trial sections (Retry, View Replay, the replays'
+    // Restart Replay / Start Race and their loops; Page vtable +0x20 startReinit) and the replay
+    // pause pages over the running replay (race_results.hpp RaceReplayPause, PAGES).
+    mkw::UiAction queuedRestart = mkw::UiAction::None;
+    auto replayPauseStorage = std::make_unique<mkw::RaceReplayPause>();
+    auto &replayPause = *replayPauseStorage;
+    mkw::FlowPauseInput replayPauseInput;
+    enum class TimeTrialRestart
+    {
+        Retry,
+        ViewReplay,
+        SameReplay,
+        RaceThisGhost
+    };
+    auto queueTimeTrialRestart = [&](TimeTrialRestart kind)
+    {
+        // RaceMenuPage_onButtonFront (PAL 0x8085A0F4): case 3 Retry (section 0x1F with the retry
+        // ghost), cases 4 / 10 View Replay / Restart Replay (section 0x2F), case 15 (0x34 again),
+        // case 14 Start Race (0x1F against the watched ghost, the player's own driver: the next
+        // applySelection reads the menu's choice again); the replays' loops restart the same way.
+        if (kind == TimeTrialRestart::Retry)
+        {
+            racedGhost = mkw::timeTrialSession().retryGhost(mkw::saveStore());
+            menu.selection.ghostChoice = racedGhost.valid() ? 0 : 2;
+        }
+        else if (kind == TimeTrialRestart::ViewReplay || (kind == TimeTrialRestart::SameReplay && replayKind == mkw::ReplayKind::Run))
+            viewReplayQueued = true;
+        else if (kind == TimeTrialRestart::RaceThisGhost)
+            menu.selection.ghostChoice = 0;
+        racedGhostPinned = true;
+        queuedRestart = mkw::UiAction::RestartRace;
+        sectionFadeIn = true;
+        menu.enter(mkw::UiPage::Confirm);
+        LOGF("time trial restart kind=%u ghost=%d replay=%u", unsigned(kind), int(racedGhost.valid()), unsigned(viewReplayQueued));
+    };
+    // The replay pause pages' buttons, when RaceReplayPause hands them over.
+    auto replayPauseAction = [&](mkw::FlowButton button)
+    {
+        switch (button)
+        {
+        case mkw::FlowButton::QuitReplay: // case 0xB in section 0x2F: page 0x21 over the replay
+            results.openMenu();
+            break;
+        case mkw::FlowButton::RestartReplay: // case 10
+        case mkw::FlowButton::WatchRestart:  // case 15
+            queueTimeTrialRestart(TimeTrialRestart::SameReplay);
+            break;
+        case mkw::FlowButton::WatchRaceGhost: // case 14
+            queueTimeTrialRestart(TimeTrialRestart::RaceThisGhost);
+            break;
+        case mkw::FlowButton::ConfirmQuit: // case 0x18 in section 0x34: section 0x4A (cup select)
+            menu.enter(mkw::UiPage::Cup);
+            break;
+        default:
+            break;
+        }
+    };
     // RaceMenuPage_onButtonFront's Next (PAL 0x8085A0F4, case 7) calls
     // RaceConfig::update (0x80531CE4: race number +0x177C + 1); the next
     // initRace (0x805302C4 -> 0x8052FB90) zeroes the points only on race 0.
@@ -2233,6 +2369,9 @@ int main()
         in.beforeRespawn = status.onBit(K::Kart::eStatus::BeforeRespawn);
         in.inRespawn = status.onBit(K::Kart::eStatus::InRespawn);
         in.finished = raceGrid.finished();
+        in.replay = replayKind != mkw::ReplayKind::None;
+        in.replayTv = replayCamera.tv;
+        in.ghostReplay = replayKind == mkw::ReplayKind::Ghost;
         in.oobRequest = kart->collide()->oobCameraRequest();
         in.findArea = [](void *, int current, mkw::Vec3 p)
         { return int(K::System::CourseMap::Instance()->getCurrentAreaID(int16_t(current), K::EGG::Vector3f(p.x, p.y, p.z), K::System::MapdataAreaBase::Type(0))); };
@@ -2263,17 +2402,57 @@ int main()
         // nothing the chase camera wrote last race (explosion, half-pipe, falling) carries over.
         cameraInput = mkw::RaceCameraInput{};
         fillCameraInput(cameraInput);
-        cameraDirector->reset(startPan, vec(startPos), vec(startAngles), cameraInput);
+        cameraDirector->reset(replayKind == mkw::ReplayKind::Run ? mkw::StartPanParam{} : startPan, vec(startPos), vec(startAngles), cameraInput);
         flow = {};
         flow.preview = intro.active();
         results.reset();
         resultsInput = {};
+        replayPause.reset();
+        replayPauseInput = {};
         resultsReported = false;
         flowUi.unloadResults();
         LOGF("race camera: start pan %u points, goal camera %d, camera areas %u", startPan.count, cameraCourse->goalCamera, unsigned(cameraCourse->areaCamera.size()));
     };
     // GPVSLeaderboardUpdate::FillRows (USA 0x8085A1C8): rows in finishing
     // order with the VS points before this race and the points it adds.
+    // The splits page opens (TimeAttackSplitsPage beforeInAnim fn_1_34577C, PAL 0x80855B30): DATA
+    // writes the records, the best lap and the personal-best ghost; PAGES shows the result.
+    auto fillTimeTrial = [&]()
+    {
+        auto &store = mkw::saveStore();
+        const auto &r = mkw::timeTrialSession().commit(store);
+        auto flowTime = [](mkw::RkgTime t, bool valid) { return mkw::FlowTime{t.min, t.sec, t.ms, valid}; };
+        mkw::FlowTimeTrialView view;
+        view.total = flowTime(r.run.finish, r.valid);
+        for (unsigned lap = 0; lap < view.laps.size(); ++lap)
+            view.laps[lap] = flowTime(r.run.laps[lap], r.valid);
+        view.lapCount = uint8_t(view.laps.size());
+        view.newRecord = r.newRecord;
+        view.bestLap = int8_t(r.bestLapIndex);
+        view.ghostSaved = r.ghostSaved;
+        view.expertAppeared = r.expertAppeared;
+        if (store.current() >= 0)
+            utf8Name(store.name(unsigned(store.current())), view.name, sizeof view.name);
+        const auto board = mkw::timeTrialSession().board(store);
+        auto row = [&](const mkw::TtBoardRow &b) { return mkw::FlowBoardRow{flowTime(b.time, b.valid), b.character, b.vehicle, b.controller == 0, b.highlight}; };
+        for (unsigned i = 0; i < view.top.size(); ++i)
+            view.top[i] = row(board.top[i]);
+        view.bestLapRow = row(board.bestLap);
+        results.fillTimeTrial(view);
+        ghostTimesStale = true; // commit() invalidated the ghosts when it saved one
+        LOGF("time trial commit rank=%d best_lap=%d ghost_saved=%d expert=%d", r.rank, r.bestLapIndex, int(r.ghostSaved), int(r.expertAppeared));
+        // QA: the recorded positions beside the saved ghost (pb-XX.trace).
+        if (kQa && r.ghostSaved)
+        {
+            char tracePath[96];
+            snprintf(tracePath, sizeof tracePath, "%s/pb-%02x.trace", mkw::TimeTrialGhost::Folder, unsigned(Courses[courseChoice].id));
+            if (FILE *f = fopen(tracePath, "wb"))
+            {
+                fwrite(ghostTrace.data(), sizeof(GhostTraceRow), ghostTrace.size(), f);
+                fclose(f);
+            }
+        }
+    };
     auto fillResults = [&]()
     {
         const auto &scenario = K::System::RaceConfig::Instance()->raceScenario();
@@ -2789,6 +2968,13 @@ int main()
         reload |= ghostKey != opponentGhost;
         opponentGhost = ghostKey;
         battleTicks = 0;
+        lapHold.reset(1);
+        ttMaxLap = 1;
+        ghostMessage = false;
+        ghostDiff.reset(false, {}, 0, 1);
+        replayLoop.reset(replayKind);
+        replayCamera.reset(replayKind);
+        replayFinishFrame = -1;
         balloonBattle.reset(raceGrid.count());
         // Retail balloon battle calls from the kart code: falls and object hits lose a balloon,
         // Mega crushes too, Star contact and mushroom bumps steal one.
@@ -2826,8 +3012,21 @@ int main()
                 }
             ghostRun.reset();
             ghostFrame = 0;
-            ghostRecording = !watchReplay;
-            ghostSaved = false;
+            // A Time Trial race records the run (and DATA's session snapshots the course's
+            // records, fn_1_34D1B0); View Replay plays the last run back, Watch the Replay
+            // records nothing.
+            ghostRecording = replayKind == mkw::ReplayKind::None;
+            if (replayKind == mkw::ReplayKind::None)
+            {
+                replayRun.reset();
+                mkw::timeTrialSession().begin(mkw::saveStore(), unsigned(Courses[courseChoice].id), racedGhost);
+            }
+            else
+                replayRun.rewind();
+            // CtrlRaceGhostDiffTime runs on the race page when players[1] is a ghost
+            // (RaceConfig +0x128 == 3); the replay page has none.
+            if (replayKind == mkw::ReplayKind::None && raceGhost && ttGhost.ready())
+                ghostDiff.reset(true, ttGhost.header().laps, ttGhost.header().lapCount, 1);
             ghostFinishLogged = false;
             ghostTrace.clear();
             ghostTraceRef.clear();
@@ -3245,6 +3444,7 @@ int main()
         else if (trackLoadFailed || !loadDriver())
             trackLoadFailed = true;
         stage("player");
+        raceHud.timeTrialArt = timeTrial;
         if (fullRace && !trackLoadFailed && !raceHud.load())
         {
             trackLoadFailed = true;
@@ -3253,6 +3453,7 @@ int main()
         // Lakitu is presentation only: skip it rather than crowd LINEAR on large courses.
         if (fullRace && !trackLoadFailed && !(linearSpaceFree() > 4u * 1024 * 1024 && lakitu.load()))
             report("Lakitu unavailable");
+        flowUi.setTimeTrial(timeTrial);
         if (fullRace && !trackLoadFailed && !flowUi.load())
             report("FAIL race flow UI load");
         if (fullRace && !trackLoadFailed)
@@ -4475,6 +4676,26 @@ int main()
                 if (results.hudGone())
                     down &= ~u32(KEY_START);
             }
+            // RacePage_onPause (0x808569BC) in a replay: pages 0x39 / 0x1F over the running replay,
+            // from the countdown until the race is over (owner decision 8: it keeps running).
+            if (replayKind != mkw::ReplayKind::None)
+            {
+                const unsigned replayStage = unsigned(K::System::RaceManager::Instance()->stage());
+                if ((down & KEY_START) && !replayPause.active() && !results.active() && flowUi.pauseLoaded() &&
+                    mkw::canPauseReplay(replayKind, replayStage, replayRun.consumed()))
+                    replayPause.open(replayKind == mkw::ReplayKind::Run ? mkw::FlowReplay::Run : mkw::FlowReplay::Ghost);
+                down &= ~u32(KEY_START);
+                if (replayPause.accepting())
+                {
+                    replayPauseInput.up |= (down & (KEY_DUP | KEY_CPAD_UP)) != 0;
+                    replayPauseInput.down |= (down & (KEY_DDOWN | KEY_CPAD_DOWN)) != 0;
+                    replayPauseInput.accept |= (down & KEY_A) != 0;
+                }
+                // UI bit 0x100 (Classic X, ZR or -; owner decision 7: X, ZR or SELECT) switches
+                // between the TV cameras and the chase camera (RaceCamera Update 0x805A21D0).
+                if (down & (KEY_X | KEY_ZR | KEY_SELECT))
+                    replayCamera.press();
+            }
             if (down & KEY_START)
                 menu.input({false, false, false, false, false, false, true});
             // Section 0x35 after the last GP race's Next (EventLeave): the award or losing scene
@@ -4497,7 +4718,11 @@ int main()
                     raceSound.pause(true);
                 // A Grand Prix's next race starts without visiting the menus.
                 const bool queued = nextRaceQueued;
-                auto action = queued ? mkw::UiAction::StartRace : runMenu();
+                // Retry, View Replay and the replays' restarts and loops re-initialise the race
+                // section (Page vtable +0x20 startReinit) without visiting the menus.
+                const auto restartAction = queuedRestart;
+                queuedRestart = mkw::UiAction::None;
+                auto action = restartAction != mkw::UiAction::None ? restartAction : queued ? mkw::UiAction::StartRace : runMenu();
                 nextRaceQueued = false;
                 renderer.setDeferred(deferredRace);
                 if (action == mkw::UiAction::Exit)
@@ -4526,6 +4751,9 @@ int main()
                     raceLoadStart = svcGetSystemTick();
                     renderer.waitForGpu();
                     menuRenderer.release();
+                    // Restart (pause case 2) re-initialises section 0x1F with the same ghost buffer.
+                    if (action == mkw::UiAction::RestartRace)
+                        racedGhostPinned = true;
                     applySelection();
                     startVsRace(action == mkw::UiAction::RestartRace);
                     setRaceSession(action == mkw::UiAction::RestartRace);
@@ -4569,6 +4797,7 @@ int main()
                         trickModel.reset();
                         driverSignals.reset();
                         ++restarts;
+                        raceHud.timeTrialArt = timeTrial;
                         if (!trackLoadFailed && !raceHud.load())
                         {
                             trackLoadFailed = true;
@@ -4576,6 +4805,7 @@ int main()
                         }
                         if (!trackLoadFailed && !(linearSpaceFree() > 4u * 1024 * 1024 && lakitu.load()))
                             report("Lakitu unavailable");
+                        flowUi.setTimeTrial(timeTrial);
                         if (!trackLoadFailed && !flowUi.load())
                             report("FAIL race flow UI load");
                         if (!trackLoadFailed)
@@ -4648,7 +4878,7 @@ int main()
                 resetKartFx();
                 accumulator = 0;
             }
-            if (fullRace && (down & KEY_SELECT))
+            if (fullRace && replayKind == mkw::ReplayKind::None && (down & KEY_SELECT))
                 raceHud.speedometer = !raceHud.speedometer;
             if (qaMode && ((down & KEY_SELECT) || (!replay && (down & (KEY_X | KEY_Y)))))
             {
@@ -4704,7 +4934,7 @@ int main()
             // After the goal RaceinfoPlayer_endRace (PAL 0x805347F4) points the racer's input at
             // its KPad dummy, so the look-back gate (0x805A66D8) no longer sees the pad.
             const bool raceOver = balloonBattleMode ? battleTicks >= mkw::BalloonBattle::DurationTicks : raceGrid.finished();
-            lookBehind = fullRace && !qaMode && !autoplay && !raceOver && (held & (KEY_X | KEY_ZL));
+            lookBehind = fullRace && !qaMode && !autoplay && !raceOver && replayKind == mkw::ReplayKind::None && (held & (KEY_X | KEY_ZL));
             if (fullRace)
                 buttons &= ~4u; // Inventory owns L in races; retain stock mushrooms in trace/QA.
             auto trick = K::System::Trick::None;
@@ -4777,6 +5007,17 @@ int main()
                 // Restore current human input every simulation tick before any
                 // temporary autopilot override, including catch-up frame exits.
                 controller->setInputsRawStick(buttons, stick + 7, stickY + 7, trick);
+                // View Replay (section 0x2F): the Local racer's pad plays the run back frame by
+                // frame from the countdown (postInitControllers 0x8052ED28: its GhostWriter
+                // stream as a ghost controller); before it, neutral. The item bit drives the
+                // native inventory as the pad's L did (Kinoko never sees it in a race).
+                mkw::GhostFrame replayFrame{0, 7, 7, 0};
+                if (replayKind == mkw::ReplayKind::Run)
+                {
+                    if (ghostStep)
+                        replayFrame = replayRun.next();
+                    controller->setInputsRawStick(uint16_t(replayFrame.buttons & ~4u), replayFrame.stickX, replayFrame.stickY, K::System::Trick(replayFrame.trick));
+                }
                 // RaceinfoPlayer_update (0x80535304) counts the GP rank frames before the lap
                 // update, so the finish state is the one before this tick.
                 const bool gpFinishedBefore = fullRace && raceGrid.finished();
@@ -4820,6 +5061,8 @@ int main()
                     // Watch the Replay: player 0's Triple Mushroom follows the ghost too.
                     if (raceGrid.ghost(0))
                         inputs[0] = {ghostStep && ttGhost.item(ghostFrame), false, false};
+                    else if (replayKind == mkw::ReplayKind::Run && !afterGoal)
+                        inputs[0] = {(replayFrame.buttons & 4) != 0, false, false};
                     playerItem = inputs[0].use;
                     // CPU items: retail AIItemRace commands from the previous AI tick.
                     for (unsigned i = 1; i < raceGrid.count(); ++i)
@@ -4926,8 +5169,10 @@ int main()
                     if (ghostRecording)
                     {
                         const auto &in = K::System::KPadDirector::Instance()->playerInput(0).currentState();
-                        ghostRun.push({uint8_t((in.buttons & ~4u) | (playerItem ? 4u : 0u)), uint8_t(std::lround(in.stick.x * 7.f) + 7),
-                                       uint8_t(std::lround(in.stick.y * 7.f) + 7), uint8_t(in.trick)});
+                        const mkw::GhostFrame frame{uint8_t((in.buttons & ~4u) | (playerItem ? 4u : 0u)), uint8_t(std::lround(in.stick.x * 7.f) + 7),
+                                                    uint8_t(std::lround(in.stick.y * 7.f) + 7), uint8_t(in.trick)};
+                        ghostRun.push(frame);
+                        replayRun.push(frame);
                         if (kQa)
                             ghostTrace.push_back(ghostTraceRow(0));
                         ghostRecording = !K::System::RaceManager::Instance()->player(0).finished();
@@ -5070,8 +5315,26 @@ int main()
                     if (finished && !flow.finished)
                     {
                         raceEvents.emit(mkw::RaceEvent::Finish, physicsSteps, int(balloonBattleMode ? balloonBattle.rank(0) : raceGrid.rank()));
-                        results.finish();
-                        if (!watchReplay && !kQa)
+                        // A Time Trial goes on to the splits page, the top-times board and page 0x21;
+                        // a replay has no result pages (its HUD page 0x37 has only the finish text).
+                        if (replayKind != mkw::ReplayKind::None)
+                        {
+                            replayFinishFrame = 0;
+                            // QA: View Replay re-simulates the run from its inputs; it must finish on
+                            // the run's time to the millisecond (log line "view replay finish").
+                            if (replayKind == mkw::ReplayKind::Run)
+                            {
+                                const auto &t = race->player(0).raceTimer();
+                                const unsigned expected = unsigned(mkw::rkgMilliseconds(mkw::timeTrialSession().result().run.finish));
+                                const unsigned actual = unsigned(t.min) * 60000u + unsigned(t.sec) * 1000u + unsigned(t.mil);
+                                LOGF("view replay finish expected=%u actual=%u frames=%u %s", expected, actual, replayRun.frames(), expected == actual ? "OK" : "DESYNC");
+                            }
+                        }
+                        else if (timeTrial)
+                            results.finishTimeTrial();
+                        else
+                            results.finish();
+                        if (replayKind == mkw::ReplayKind::None && !kQa)
                         {
                             tally = {};
                             tally.battle = balloonBattleMode;
@@ -5094,75 +5357,28 @@ int main()
                             tallyPending = true;
                             tallyStep = physicsSteps + 0x78;
                         }
-                        if (timeTrial && !watchReplay && courseChoice < bestTimes.size())
+                        // RacePage_beforeCalc (0x80856CEC) on the FINISH frame: DATA's outcome (FINISH! /
+                        // YOU WIN! / YOU LOSE, the goal type, the prospective top-5 place). Nothing is
+                        // written here: the splits page commits (fn_1_34577C 0x80855B30, EventFill).
+                        if (timeTrial && replayKind == mkw::ReplayKind::None)
                         {
-                            const auto &t = race->player(0).raceTimer();
-                            const uint32_t ms = uint32_t(t.min) * 60000u + uint32_t(t.sec) * 1000u + uint32_t(t.mil);
-                            // fn_1_34577C (PAL 0x80855B30): every finished run enters the
-                            // licence's top 5 when it ranks (License_getLeaderboardSlot);
-                            // the fastest lap is kept apart (RKPD 0x49C0).
-                            mkw::TimeRecord run;
-                            run.ms = ms;
+                            const auto &me = race->player(0);
+                            mkw::TtRunInput run;
+                            run.course = unsigned(Courses[courseChoice].id);
+                            run.finish = {me.raceTimer().min, me.raceTimer().sec, me.raceTimer().mil};
+                            for (unsigned lap = 0; lap < run.laps.size(); ++lap)
+                            {
+                                const auto split = me.getLapSplit(lap + 1);
+                                run.laps[lap] = {split.min, split.sec, split.mil};
+                            }
                             run.character = uint8_t(selectedVehicle().character);
                             run.vehicle = uint8_t(selectedVehicle().vehicle);
-                            run.controller = 2; // the port's ghosts record the Classic Controller
-                            const unsigned retailCourse = unsigned(Courses[courseChoice].id);
-                            if (ms && mkw::saveStore().recordTime(retailCourse, run) == 0)
-                            {
-                                bestTimes[courseChoice] = ms;
-                                newRecord = true;
-                            }
-                            uint32_t bestLap = 0;
-                            for (unsigned lap = 0; lap < 3; ++lap)
-                            {
-                                const auto split = race->player(0).getLapSplit(lap + 1);
-                                const uint32_t lapMs = uint32_t(split.min) * 60000u + uint32_t(split.sec) * 1000u + uint32_t(split.mil);
-                                if (lapMs && (!bestLap || lapMs < bestLap))
-                                    bestLap = lapMs;
-                            }
-                            if (bestLap)
-                            {
-                                mkw::TimeRecord lapRecord = run;
-                                lapRecord.ms = bestLap;
-                                mkw::saveStore().recordBestLap(retailCourse, lapRecord);
-                            }
-                            // The run becomes the course's ghost when it beats the saved one.
-                            const unsigned course = unsigned(Courses[courseChoice].id);
-                            const uint32_t savedGhost = mkw::TimeTrialGhost::savedTime(course);
-                            if (ms && !ghostRun.full() && (!savedGhost || ms < savedGhost))
-                            {
-                                mkw::GhostInfo info;
-                                info.finish = {t.min, t.sec, t.mil};
-                                for (unsigned lap = 0; lap < info.laps.size(); ++lap)
-                                {
-                                    const auto split = race->player(0).getLapSplit(lap + 1);
-                                    info.laps[lap] = {split.min, split.sec, split.mil};
-                                }
-                                info.course = uint8_t(course);
-                                info.character = uint8_t(selectedVehicle().character);
-                                info.vehicle = uint8_t(selectedVehicle().vehicle);
-                                info.automaticDrift = automaticDrift;
-                                const time_t now = time(nullptr);
-                                if (const tm *date = gmtime(&now); date && date->tm_year >= 100 && date->tm_year < 200)
-                                {
-                                    info.year = uint8_t(date->tm_year - 100);
-                                    info.month = uint8_t(date->tm_mon + 1);
-                                    info.day = uint8_t(date->tm_mday);
-                                }
-                                ghostSaved = mkw::TimeTrialGhost::save(ghostRun, info);
-                                ghostTimesStale = true; // a failed save may still have removed the old ghost
-                                LOGF("ghost saved=%d time=%u frames=%u", int(ghostSaved), ms, ghostRun.frames());
-                                if (kQa && ghostSaved)
-                                {
-                                    char tracePath[96];
-                                    snprintf(tracePath, sizeof tracePath, "%s/pb-%02x.trace", mkw::TimeTrialGhost::Folder, course);
-                                    if (FILE *f = fopen(tracePath, "wb"))
-                                    {
-                                        fwrite(ghostTrace.data(), sizeof(GhostTraceRow), ghostTrace.size(), f);
-                                        fclose(f);
-                                    }
-                                }
-                            }
+                            run.automaticDrift = automaticDrift;
+                            run.inputs = &ghostRun;
+                            const auto &result = mkw::timeTrialSession().finish(mkw::saveStore(), run, ttGhost);
+                            newRecord = result.newRecord;
+                            LOGF("time trial finish time=%u rank=%d message=0x%x type=%u frames=%u", unsigned(mkw::rkgMilliseconds(run.finish)), result.rank,
+                                 unsigned(result.finishMessage), unsigned(result.finishType), ghostRun.frames());
                         }
                     }
                     {
@@ -5173,13 +5389,12 @@ int main()
                         const uint32_t events = results.step(resultsInput);
                         resultsInput = {};
                         // CtrlRaceResult rows (UIControl_setSfxIds, PAL 0x807F4F9C): SE_RSLT_IN
-                        // as each row starts sliding in, SE_RSLT_OUT as it starts leaving.
+                        // as each row starts sliding in, SE_RSLT_OUT as it starts leaving (the
+                        // GP/VS boards and the Time Trial top-times board).
                         const Phase phase = results.phase();
-                        const bool rowsIn = phase == Phase::UpdateIn || phase == Phase::TotalIn, rowsOut = phase == Phase::UpdateOut || phase == Phase::TotalOut;
-                        if (rowsIn || rowsOut)
-                            for (unsigned i = 0; i < results.rowCount(); ++i)
-                                if (results.pageFrame() == unsigned(mkw::FlowResultRows[i].delay) + 1)
-                                    sound.play(rowsIn ? mkw::snd::id::SE_RSLT_IN : mkw::snd::id::SE_RSLT_OUT);
+                        bool rowsEntering = false;
+                        for (uint32_t rows = results.rowSlideStarts(rowsEntering); rows; rows &= rows - 1)
+                            sound.play(rowsEntering ? mkw::snd::id::SE_RSLT_IN : mkw::snd::id::SE_RSLT_OUT);
                         // The top row's count ticks SE_RSLT_POINT_UP (PAL 0x807F5A50).
                         if (phase == Phase::Update && results.rowCount() && results.count(0).shown != shownBefore)
                             sound.play(mkw::snd::id::SE_RSLT_POINT_UP);
@@ -5188,7 +5403,12 @@ int main()
                         if (events & Flow::EventLeaveStart)
                             raceSound.fadeOut();
                         if (events & Flow::EventFill)
-                            fillResults();
+                        {
+                            if (timeTrial)
+                                fillTimeTrial();
+                            else
+                                fillResults();
+                        }
                         if ((events & Flow::EventResultsShown) && timeTrial && newRecord)
                             sound.play(mkw::snd::id::SE_RSLT_NEW_RECORD); // PAL 0x80855DFC
                         if (events & Flow::EventResultsShown)
@@ -5203,7 +5423,8 @@ int main()
                         if (events & Flow::EventOptionChosen)
                         {
                             raceEvents.emit(mkw::RaceEvent::OptionChosen, physicsSteps, results.chosen());
-                            LOGF("race end option %s (race %u/%u)", results.chosen() == 0 ? (results.finalRace() ? "Next" : "Next Race") : "Quit Game", vsSet.race, Flow::VSRaces);
+                            LOGF("race end option %s button=0x%x (race %u/%u)", results.chosen() == 0 ? (results.finalRace() ? "Next" : "Next Race") : "Quit Game",
+                                 unsigned(results.chosenButton()), vsSet.race, Flow::VSRaces);
                         }
                         if (events & Flow::EventLeave)
                         {
@@ -5235,7 +5456,12 @@ int main()
                             if (menu.page == mkw::UiPage::Results)
                             {
                                 menu.cursor = unsigned(std::max(0, results.chosen()));
-                                nextRaceQueued = menu.input({false, false, false, false, true}) == mkw::UiAction::StartRace;
+                                const auto endAction = menu.input({false, false, false, false, true});
+                                nextRaceQueued = endAction == mkw::UiAction::StartRace;
+                                // Page 0x21 (RaceMenuPage_onButtonFront 0x8085A0F4): Retry (case 3) races
+                                // the retry ghost, View Replay (case 4) replays this run (section 0x2F).
+                                if (endAction == mkw::UiAction::RetryRace || endAction == mkw::UiAction::ViewReplay)
+                                    queueTimeTrialRestart(endAction == mkw::UiAction::RetryRace ? TimeTrialRestart::Retry : TimeTrialRestart::ViewReplay);
                             }
                             // Section 0x35 next: the award scene or the losing scene, then the
                             // unlocks/credits agent's afterAward hand-off (main loop, runGpAward).
@@ -5247,6 +5473,43 @@ int main()
                             }
                         }
                         flowUi.step(results);
+                        // The replay pause pages over the running replay (owner decision 8).
+                        const auto pauseButton = replayPause.step(replayPauseInput);
+                        replayPauseInput = {};
+                        flowUi.stepPause(replayPause);
+                        if (pauseButton != mkw::FlowButton::None)
+                            replayPauseAction(pauseButton);
+                    }
+                    // Release 2 race page controls and replays (race_replay.hpp), once per step.
+                    {
+                        const auto &me = race->player(0);
+                        ttMaxLap = std::max<unsigned>(ttMaxLap, unsigned(std::max<int>(me.currentLap(), 1)));
+                        auto split = [&](unsigned lap)
+                        {
+                            const auto t = me.getLapSplit(std::clamp(lap, 1u, 3u));
+                            return mkw::RkgTime{t.min, t.sec, t.mil};
+                        };
+                        lapHold.step(ttMaxLap, me.finished(), split);
+                        if (timeTrial && replayKind == mkw::ReplayKind::None)
+                        {
+                            ghostDiff.step(ttMaxLap, split);
+                            // RacePage_afterCalc: the GhostMessage updates while the race runs.
+                            if (stage < unsigned(K::System::RaceManager::Stage::FinishGlobal))
+                                ghostMessage = mkw::ghostMessageShown(ghostMessage, replayRun.full(), unsigned(race->timerManager().currentTimer().min));
+                        }
+                        if (replayKind != mkw::ReplayKind::None)
+                        {
+                            if (replayFinishFrame >= 0)
+                                ++replayFinishFrame;
+                            mkw::ReplayEndInput end;
+                            end.pageActive = !replayPause.active() && !results.active();
+                            end.raceOver = replayKind == mkw::ReplayKind::Run ? stage >= unsigned(K::System::RaceManager::Stage::FinishGlobal) : me.finished();
+                            end.stage = stage;
+                            end.fanfare = raceSound.goalMusicPlaying();
+                            end.consumed = replayRun.consumed();
+                            if (replayLoop.step(end))
+                                queueTimeTrialRestart(TimeTrialRestart::SameReplay);
+                        }
                     }
                     flow.stage = stage;
                     flow.preview = intro.active();
@@ -5308,20 +5571,13 @@ int main()
                             mkw::fillRaceAudioItems(actors, *raceItems);
                             actors.balloonAlarm = raceHud.chaseAlarm(actors.balloonX, actors.balloonRate);
                             actors.mirror = mirrorMode;
-                            // The Time Trial goal voice's result (RacePage_beforeCalc, PAL 0x80856CEC):
-                            // another's ghost beaten 0, else 2; without one or with the player's own, 0
-                            // for a new best time. A top-five place (1) or none (2) needs the five-time
-                            // ranking this port does not keep: not known (4, no voice).
+                            // The Time Trial goal voice's result (RacePage_beforeCalc, PAL 0x80856CEC,
+                            // fn_1_27D10C): DATA's goal type of the run (0 win / first, 1 top five, 2 bad,
+                            // 4 not set). View Replay keeps the run's (retail sets none in section 0x2F
+                            // without another's ghost; the same comparison otherwise); a watched ghost none.
                             actors.timeTrialResult = 4;
                             if (timeTrial && !watchReplay && me.finished())
-                            {
-                                const auto &t = me.raceTimer();
-                                const uint32_t ms = uint32_t(t.min) * 60000u + uint32_t(t.sec) * 1000u + uint32_t(t.mil);
-                                if (ttGhost.ready() && !ttGhost.own())
-                                    actors.timeTrialResult = ms < mkw::rkgMilliseconds(ttGhost.header().finish) ? 0 : 2;
-                                else if (newRecord)
-                                    actors.timeTrialResult = 0;
-                            }
+                                actors.timeTrialResult = mkw::timeTrialSession().result().finishType;
                             mkw::fillRaceAudioObjects(actors);
                             if (jumpAction)
                                 actors.kart[0].cues |= mkw::cue::JumpAction;
@@ -5454,12 +5710,12 @@ int main()
                 {
                     const auto &t = K::System::RaceManager::Instance()->player(0).raceTimer();
                     const uint32_t ms = uint32_t(t.min) * 60000u + uint32_t(t.sec) * 1000u + uint32_t(t.mil);
+                    (void)ms;
+                    const unsigned goalType = mkw::timeTrialSession().result().finishType;
                     if (watchReplay)
                         signals.finishType = 0;
-                    else if (ttGhost.ready() && !ttGhost.own())
-                        signals.finishType = ms < mkw::rkgMilliseconds(ttGhost.header().finish) ? 0 : 2;
                     else
-                        signals.finishType = newRecord ? 0 : 1;
+                        signals.finishType = goalType < 4 ? int(goalType) : 1;
                 }
                 else
                     signals.finishType = fullRace ? mkw::DriverController::finishTypeForRank(raceGrid.rank(), raceGrid.count()) : 0;
@@ -5837,6 +6093,9 @@ int main()
                 }
                 // Board and menu textures arrive one per frame after the finish,
                 // well before the board slides in.
+                // A replay's pause pages and page 0x21 (Quit Replay), one texture per frame.
+                if (replayKind != mkw::ReplayKind::None && !flowUi.pauseLoaded())
+                    flowUi.loadPauseStep();
                 if (results.active() && !resultsReported)
                 {
                     if (flowUi.loadResultsStep())
@@ -6105,7 +6364,29 @@ int main()
             if (fullRace && !intro.active())
             {
                 auto *race = K::System::RaceManager::Instance();
-                raceHud.drawOverlay(renderer, *raceItems, unsigned(race->stage()), race->timer(), balloonBattleMode ? balloonBattle.rank(0) : raceGrid.rank(), raceGrid.lap(), balloonBattleMode ? battleTicks >= mkw::BalloonBattle::DurationTicks : raceGrid.finished(), physicsSteps, results.finishFrame(), results.hudSlide());
+                // The Time Trial race page (mask 0x116E) and the replay page 0x37 (mask 4).
+                auto &ttHud = raceHud.timeTrial;
+                ttHud.race = timeTrial && replayKind == mkw::ReplayKind::None;
+                ttHud.replay = replayKind != mkw::ReplayKind::None;
+                ttHud.noNameBalloons = replayKind == mkw::ReplayKind::Run;
+                ttHud.finishMessage = replayKind == mkw::ReplayKind::Ghost ? 0 : timeTrial ? mkw::timeTrialSession().result().finishMessage : 0x4B5;
+                ttHud.diffLook = ttHud.race ? uint8_t(ghostDiff.look()) : 0;
+                ttHud.diffFrame = ghostDiff.frame();
+                ttHud.diffText = ghostDiff.text();
+                ttHud.ghostMessage = ttHud.race && ghostMessage;
+                // A replay's finish: the count's FINISH animation, then the page closes after the
+                // same hold as the race page's (counter > 0x78); a watched ghost's at its finish.
+                int hudFinishFrame = results.finishFrame();
+                float hudSlide = results.hudSlide();
+                if (replayKind == mkw::ReplayKind::Run && replayFinishFrame >= 0)
+                {
+                    hudFinishFrame = replayFinishFrame;
+                    const int out = replayFinishFrame - int(mkw::RaceResultsFlow::FinishCountFrames + mkw::RaceResultsFlow::FinishHoldFrames);
+                    hudSlide = out < 0 ? -1.f : std::min(1.f, float(out) * .05f);
+                }
+                else if (replayKind == mkw::ReplayKind::Ghost && replayFinishFrame >= 0)
+                    hudSlide = 1.f;
+                raceHud.drawOverlay(renderer, *raceItems, unsigned(race->stage()), race->timer(), balloonBattleMode ? balloonBattle.rank(0) : raceGrid.rank(), raceGrid.lap(), balloonBattleMode ? battleTicks >= mkw::BalloonBattle::DurationTicks : raceGrid.finished(), physicsSteps, hudFinishFrame, hudSlide);
                 if (balloonBattleMode && !results.hudGone())
                 {
                     char status[40], timer[16];
@@ -6115,28 +6396,12 @@ int main()
                     renderer.drawScreenText(status, 12, 14, 1.f, 0xffffffffu);
                     renderer.drawScreenText(timer, 12, 28, 1.f, 0xffffffffu);
                 }
-                if (timeTrial && courseChoice < bestTimes.size() && !results.hudGone())
-                {
-                    // Best time under the lap counter; NEW RECORD! once beaten.
-                    char best[32];
-                    if (bestTimes[courseChoice])
-                    {
-                        char t[16];
-                        formatTime(t, sizeof t, bestTimes[courseChoice]);
-                        snprintf(best, sizeof best, "BEST %s", t);
-                    }
-                    else
-                        snprintf(best, sizeof best, "BEST -:--.---");
-                    renderer.drawScreenText(best, 392 - 6 * float(std::strlen(best)), 62, 1.f, 0xffffffffu);
-                    if (newRecord)
-                        renderer.drawScreenText("NEW RECORD!", 200 - 33 * 2, 84, 2.f, 0xffe040ffu);
-                    if (ghostSaved)
-                        renderer.drawScreenText("GHOST SAVED", 200 - 33, 108, 1.f, 0xffffffffu);
-                }
             }
             renderer.setScreenDepth(renderer.stereoLayer(mkw::stereo::HudLayer));
             if (fullRace)
                 flowUi.drawResults(renderer, results);
+            if (fullRace)
+                flowUi.drawPause(renderer, replayPause);
             renderer.setScreenDepth(0);
             profiler->mark(Profile::Hud);
             if (fullRace && menu.page != mkw::UiPage::Race)
@@ -6154,6 +6419,11 @@ int main()
                 mkw::fillBottomView(bottomView, raceGrid, *raceItems, intro.active(), physicsSteps, sceneFade);
                 bottomView.mirror = mirrorMode;
                 bottomView.exitSlide = results.hudSlide();
+                // CtrlRaceTime: a finished lap's time for 180 frames in the 'best' colour; none in a replay.
+                bottomView.replay = bottomView.replay || replayKind != mkw::ReplayKind::None;
+                if (lapHold.holding())
+                    bottomView.milliseconds = mkw::rkgMilliseconds(lapHold.shown());
+                bottomView.timerColor1 = lapHold.best() ? mkw::HudLapBestColor1[lapHold.colorFrame() % mkw::HudLapBestColor1.size()] : 0xffffffffu;
                 renderer.beginBottom();
                 bottomScreen.draw(renderer, bottomView);
             }
